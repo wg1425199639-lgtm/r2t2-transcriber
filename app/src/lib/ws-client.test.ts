@@ -374,3 +374,15 @@ it("drops stale proof replies after clear and protects hotwords at the new offse
   expect(store.exportSegments()[0].text).toEqual(delta.text);
   store.dispose();
 });
+
+it("clears transient WS_ERROR after reconnecting and receiving hello.ok", () => {
+  const store = new SessionStore(client);
+  store.connect();
+  latestSocket().dispatchEvent(new Event("error"));
+  latestSocket().close();
+  expect(store.getSnapshot().lastError?.code).toBe("WS_ERROR");
+  vi.advanceTimersByTime(500);
+  latestSocket().open();
+  expect(store.getSnapshot().lastError).toBeNull();
+  store.dispose();
+});

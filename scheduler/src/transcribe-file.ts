@@ -39,20 +39,30 @@ export async function transcribeFile(path: string, dir: string, context: string,
     if (first.status === "rejected") throw first.reason;
     let current = first.value;
     let written = false;
+    let consecutiveEmptyVoiced = 0;
     while (!current.done) {
       signal.throwIfAborted();
       const { pcm, start, end, voiced } = current.value;
       // CPU segmentation can look ahead one block while Metal decodes the current block.
       const [result, lookahead] = await Promise.allSettled([
-        voiced ? api.transcribeBlock(pcm, context) : Promise.resolve(""),
+        voiced ? api.transcribeBlock(pcm, context, signal) : Promise.resolve(""),
         parts.next(),
       ]);
       if (result.status === "rejected") throw result.reason;
       if (lookahead.status === "rejected") throw lookahead.reason;
-      const text = result.value.replace(/\s+/gu, " ");
-      if (voiced && !text) throw new Error(`${clock(start)} 有语音但无返回文字`);
+      const text = result.value.replace(/\s+/gu, " ").trim();
       const stamp = `[${clock(start)}–${clock(end)}]`;
-      await appendFile(timeline, `${stamp} ${text || "（未检测到语音，请按需核听）"}\n`);
+      if (voiced && !text) {
+        consecutiveEmptyVoiced++;
+        console.error(`[recovery] ${stamp} VAD detected energy/speech but offline ASR returned empty text (${consecutiveEmptyVoiced})`);
+        if (consecutiveEmptyVoiced >= 3) {
+          throw new Error(`${clock(start)} 连续 ${consecutiveEmptyVoiced} 段有语音但无返回文字`);
+        }
+        await appendFile(timeline, `${stamp} （未识别出文字，请按需核听）\n`);
+      } else {
+        consecutiveEmptyVoiced = 0;
+        await appendFile(timeline, `${stamp} ${text || "（未检测到语音，请按需核听）"}\n`);
+      }
       if (text) {
         await appendFile(draft, text + "\n");
         written = true;
@@ -75,6 +85,6 @@ export async function transcribeFile(path: string, dir: string, context: string,
     return result;
   } finally {
     signal.removeEventListener("abort", cancel);
-    await Promise.all([api.stop(), vad?.dispose(), file.close()]);
+    await Promise.allSettled([api.stop(), vad?.dispose(), file.close()]);
   }
 }

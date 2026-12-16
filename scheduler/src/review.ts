@@ -6,6 +6,13 @@ const maxFile = 24 * 1024 * 1024;
 const maxChars = 180_000;
 const span = 240;
 const anchor = 6;
+const wideSpan = 3000;
+const wideAnchor = 8;
+const maxWideResyncs = 20;
+const skippedPlaceholders = new Set([
+  "（未检测到语音，请按需核听）",
+  "（未识别出文字，请按需核听）",
+]);
 
 async function readBounded(path: string): Promise<string> {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -31,16 +38,16 @@ function clean(text: string): string {
 
 // Find a short matching phrase to resume after a substitution or omission.
 // Bound lookahead so an interrupted live log cannot trigger quadratic work.
-function resume(a: string, b: string, i: number, j: number): [number, number] | undefined {
+function resume(a: string, b: string, i: number, j: number, maxSpan = span, minAnchor = anchor): [number, number] | undefined {
   const seen = new Map<string, number>();
-  for (let x = i; x <= Math.min(i + span, a.length - anchor); x++) {
-    const key = a.slice(x, x + anchor);
+  for (let x = i; x <= Math.min(i + maxSpan, a.length - minAnchor); x++) {
+    const key = a.slice(x, x + minAnchor);
     if (!seen.has(key)) seen.set(key, x);
   }
   let best: [number, number] | undefined;
   let cost = Infinity;
-  for (let y = j; y <= Math.min(j + span, b.length - anchor); y++) {
-    const x = seen.get(b.slice(y, y + anchor));
+  for (let y = j; y <= Math.min(j + maxSpan, b.length - minAnchor); y++) {
+    const x = seen.get(b.slice(y, y + minAnchor));
     if (x === undefined || x - i + y - j >= cost) continue;
     best = [x, y];
     cost = x - i + y - j;
@@ -60,7 +67,7 @@ export function compare(live: string, timeline: string): string[] {
   let b = "";
   for (const line of timeline.split("\n")) {
     const match = /^(\[[^\]]+\]) (.*)$/.exec(line);
-    if (!match || match[2] === "（未检测到语音，请按需核听）") continue;
+    if (!match || skippedPlaceholders.has(match[2]!)) continue;
     const part = clean(match[2]!);
     if (b.length + part.length > maxChars) throw new Error("补转稿过长");
     b += part;
@@ -68,13 +75,18 @@ export function compare(live: string, timeline: string): string[] {
   }
   if (!a || !b || a.length > maxChars) throw new Error("缺少可对照的文字或稿件过长");
   const changes: string[] = [];
-  let i = 0, j = 0;
+  let i = 0, j = 0, wideResyncs = 0;
   while (i < a.length || j < b.length) {
     if (a[i] === b[j]) { i++; j++; continue; }
-    const [x, y] = resume(a, b, i, j) ?? [a.length, b.length];
+    let match = resume(a, b, i, j);
+    if (!match && wideResyncs < maxWideResyncs) {
+      wideResyncs++;
+      match = resume(a, b, i, j, wideSpan, wideAnchor);
+    }
+    const [x, y] = match ?? [a.length, b.length];
     const time = stamps[j] ?? stamps.at(-1);
     changes.push(`${time}\n现场  ${excerpt(a, i, x)}\n补转  ${excerpt(b, j, y)}`);
-    if (x - i > span || y - j > span) {
+    if (!match && (x - i > span || y - j > span)) {
       changes.push("后续两稿无法可靠对齐，请从上述时间段起对照原录音。");
       break;
     }

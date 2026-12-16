@@ -52,21 +52,25 @@ export async function loadProofModel(dir: string) {
       input_ids: tensor(BigInt64Array.from(tokens, BigInt)),
       attention_mask: tensor(new BigInt64Array(n).fill(1n)), token_type_ids: tensor(new BigInt64Array(n)),
     });
-    if (!logits || !(logits.data instanceof Float32Array) || logits.data.length !== n*vocab.length)
-      throw new Error("Wrong proof model output");
-    const edits: Edit[] = [];
-    for (let i = 0; i < text.length; i++) {
-      if (!han.test(text[i]!) || (!final && i >= text.length-2 && !/[。！？；]/.test(text.slice(i+1)))) continue;
-      const row = logits.data.subarray((i+1)*vocab.length, (i+2)*vocab.length);
-      const src = tokens[i+1]!;
-      let top = src;
-      for (let k = 0; k < row.length; k++) if (row[k]! > row[top]!) top = k;
-      if (top === src || !han.test(vocab[top]!)) continue;
-      let sum = 0;
-      for (const v of row) sum += Math.exp(v - row[top]!);
-      if (allowed(text, i, vocab[top]!, 1/sum, sounds[src]!, sounds[top]!, protectedWords))
-        edits.push({ offset: i, from: text[i]!, to: vocab[top]! });
+    try {
+      if (!logits || !(logits.data instanceof Float32Array) || logits.data.length !== n*vocab.length)
+        throw new Error("Wrong proof model output");
+      const edits: Edit[] = [];
+      for (let i = 0; i < text.length; i++) {
+        if (!han.test(text[i]!) || (!final && i >= text.length-2 && !/[。！？；]/.test(text.slice(i+1)))) continue;
+        const row = logits.data.subarray((i+1)*vocab.length, (i+2)*vocab.length);
+        const src = tokens[i+1]!;
+        let top = src;
+        for (let k = 0; k < row.length; k++) if (row[k]! > row[top]!) top = k;
+        if (top === src || !han.test(vocab[top]!)) continue;
+        let sum = 0;
+        for (const v of row) sum += Math.exp(v - row[top]!);
+        if (allowed(text, i, vocab[top]!, 1/sum, sounds[src]!, sounds[top]!, protectedWords))
+          edits.push({ offset: i, from: text[i]!, to: vocab[top]! });
+      }
+      return edits;
+    } finally {
+      logits?.dispose();
     }
-    return edits;
   };
 }

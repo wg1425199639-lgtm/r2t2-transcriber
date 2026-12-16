@@ -318,16 +318,17 @@ export class R2T2Adapter implements AsrAdapter {
   private batchActive = false;
   private readonly offlineId = "batch-" + randomUUID();
 
-  async transcribeBlock(pcm: Buffer, context: string): Promise<string> {
+  async transcribeBlock(pcm: Buffer, context: string, signal?: AbortSignal): Promise<string> {
     if (this.mode !== "offline" || this.batchActive || this.stopPromise || !this.server?.current?.pid) {
       throw new Error("Offline engine unavailable or busy");
     }
     if (!pcm.length || pcm.length > BATCH_MAX_BYTES || pcm.length % PCM_SAMPLE_BYTES) {
       throw new Error("Invalid offline PCM block");
     }
+    signal?.throwIfAborted();
     this.batchActive = true;
     try {
-      return await postBlock(pcm, context, this.offlineId);
+      return await postBlock(pcm, context, this.offlineId, signal);
     } finally {
       this.batchActive = false;
     }
@@ -452,39 +453,56 @@ export class R2T2Adapter implements AsrAdapter {
   };
 }
 
-function postBlock(pcm: Buffer, context: string, model: string): Promise<string> {
+function postBlock(pcm: Buffer, context: string, model: string, signal?: AbortSignal): Promise<string> {
   const boundary = "r2t2-" + randomUUID();
+  const prompt = context.replace(/\s+/gu, " ").trim()
+    .slice(0, MAX_PROMPT_CHARS).replace(/[\uD800-\uDBFF]$/u, "");
   const field = (key: string, value: string) =>
     `--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`;
   const prefix = Buffer.from(field("model", model) + field("language", "Chinese")
-    + (context ? field("prompt", context) : "")
+    + (prompt ? field("prompt", prompt) : "")
     + `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="part.wav"\r\n`
     + "Content-Type: audio/wav\r\n\r\n");
   const body = Buffer.concat([prefix, wavHeader(pcm.length + TAIL_SILENCE.length), pcm,
     TAIL_SILENCE, Buffer.from(`\r\n--${boundary}--\r\n`)]);
+  const timeout = AbortSignal.timeout(ASR_FINISH_TIMEOUT_MS);
+  const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
     const req = http.request({
       ...ENGINE_ADDRESS, method: "POST", path: "/v1/audio/transcriptions",
-      signal: AbortSignal.timeout(ASR_FINISH_TIMEOUT_MS),
+      signal: requestSignal,
       headers: { "Content-Type": `multipart/form-data; boundary=${boundary}`, "Content-Length": body.length },
     }, (res) => {
       let json = "";
+      let ended = false;
       res.setEncoding("utf8");
-      res.on("error", reject);
+      res.on("error", (error) => done(() => reject(error)));
       res.on("data", (chunk: string) => {
         json += chunk;
         if (json.length > MAX_SSE_CHARS) res.destroy(new Error("Offline response too large"));
       });
       res.once("end", () => {
-        try {
-          if (res.statusCode !== 200) throw new Error(`Offline ASR HTTP ${res.statusCode}`);
-          const data: unknown = JSON.parse(json);
-          if (!isObject(data) || typeof data.text !== "string") throw new Error("Invalid offline response");
-          resolve(data.text.trim());
-        } catch (error) { reject(error); }
+        ended = true;
+        done(() => {
+          try {
+            if (res.statusCode !== 200) throw new Error(`Offline ASR HTTP ${res.statusCode}`);
+            const data: unknown = JSON.parse(json);
+            if (!isObject(data) || typeof data.text !== "string") throw new Error("Invalid offline response");
+            resolve(data.text.trim());
+          } catch (error) { reject(error); }
+        });
+      });
+      res.once("close", () => {
+        if (!ended) done(() => reject(new Error("Offline ASR response closed prematurely")));
       });
     });
-    req.once("error", reject);
+    req.once("error", (error) => done(() => reject(error)));
     req.end(body);
   });
 }

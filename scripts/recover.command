@@ -14,6 +14,7 @@ check_idle() {
 check_idle
 src="${1:-}"
 if [[ -z "$src" ]]; then
+  mkdir -p "$base/data/sessions"
   src=$(/usr/bin/osascript - "$base/data/sessions" <<'OSA'
 on run argv
   return POSIX path of (choose file with prompt "按修改时间选择要补转的 .pcm 录音" default location (POSIX file (item 1 of argv)))
@@ -67,9 +68,11 @@ if (!result.content.trim()) throw Error("未识别到语音");
 console.log(result.path);
 JS
 then
+  rm -f "$DATA_DIR"/sessions/*.pcm
   echo "未能导出有效文字，请确认录音中有讲话并检查运行日志。原录音和待恢复标记已保留。"
   exit 1
 fi
+rm -f "$DATA_DIR"/sessions/*.pcm
 fi
 if [[ "${src:h}" == "$base/data/sessions" && -f "${src:r}.pending" ]]; then
   mv -n "${src:r}.pending" "$DATA_DIR/已补转.pending"

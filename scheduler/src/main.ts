@@ -216,6 +216,7 @@ class Recording {
   private openedSegmentId = 0;
   private vadState: VadState = "idle";
   private started = false;
+  private abortDrain = false;
 
   constructor(
     private readonly adapter: AsrAdapter,
@@ -223,6 +224,7 @@ class Recording {
     private readonly emit: (msg: ServerMessage) => void,
     private readonly updateState: (state: "running" | undefined, vad: VadState) => void,
     private readonly frameMs: FrameMs,
+    private readonly onEngineReady?: () => void,
   ) {
     this.frameBytes = frameMs === FRAME_MS ? FRAME_BYTES : SHORT_FRAME_BYTES;
     this.lagFrames = Math.floor(LAG_WARNING_MS / frameMs);
@@ -232,7 +234,8 @@ class Recording {
     return this.openedSegmentId + 1;
   }
 
-  stop(): void {
+  stop(immediate = false): void {
+    if (immediate) this.abortDrain = true;
     this.controller.abort();
     void this.capture?.stop();
   }
@@ -250,7 +253,11 @@ class Recording {
       this.offline = source.kind === "file" && source.fast;
       if (source.kind === "file") await this.startEngine();
       else void this.startEngine().catch((error: unknown) => {
-        if (!signal.aborted) this.warn("ENGINE", "引擎启动失败，继续保存录音。" + errorText(error));
+        if (!signal.aborted) {
+          this.audioOnly = true;
+          this.incomplete = true;
+          this.warn("ENGINE", "引擎启动失败，继续保存录音。" + errorText(error));
+        }
       });
       if (!signal.aborted) {
         await this.openAudioCache();
@@ -262,9 +269,13 @@ class Recording {
       if (!signal.aborted) this.fail(error);
     } finally {
       await this.capture?.stop().catch((error: unknown) => this.fail(error));
+      // Sync raw PCM to disk before waiting on ASR drain/finish so a forced shutdown cannot lose audio.
+      await this.pcm?.datasync().catch((error: unknown) => this.fail(error));
       await this.draining;
       try {
-        await this.execute(this.segmenter.stop());
+        if (!this.audioOnly || this.active) {
+          await this.execute(this.segmenter.stop());
+        }
       } catch (error) {
         this.fail(error);
       }
@@ -272,11 +283,10 @@ class Recording {
         this.active.session.abort();
         this.active = undefined;
       }
-      await this.pcm?.datasync().catch((error: unknown) => this.fail(error));
       const cleanup = await Promise.allSettled([
         this.flushAudioIndex(),
         this.pcm?.close(),
-        this.log.close(),
+        this.logFailed ? this.log.close().catch(() => {}) : this.log.close(),
         this.vad?.dispose(),
       ]);
       for (const result of cleanup) {
@@ -331,8 +341,11 @@ class Recording {
       cancelStartup = () => resolve();
       signal.addEventListener("abort", cancelStartup, { once: true });
     });
+    const starting = startAdapter(this.adapter).then(() => {
+      this.onEngineReady?.();
+    });
     try {
-      await Promise.race([startAdapter(this.adapter), canceled]);
+      await Promise.race([starting, canceled]);
     } finally {
       if (cancelStartup) signal.removeEventListener("abort", cancelStartup);
     }
@@ -442,9 +455,8 @@ class Recording {
         }
       } finally {
         clearInterval(watchdog);
-        logs.close();
       }
-      const result = await exit;
+      const result = await exit.finally(() => logs.close());
       if (signal.aborted) return;
       if (result.error) throw result.error;
       if (result.code === 3) throw new Error(source.source === "mic"
@@ -461,7 +473,8 @@ class Recording {
         return this.readCapture({ kind: "capture", source: "mic", deviceId: source.backup });
       }
       if (!this.started && source.source === "mic" && result.code === 4) {
-        throw new Error("麦克风启动失败，未录到音频。" + detail + "。请刷新音源并重新选择。");
+        const reason = detail ? detail.replace(/。+$/u, "") + "。" : "";
+        throw new Error("麦克风启动失败，未录到音频。" + reason + "请刷新音源并重新选择。");
       }
       if (result.code === 0 || result.code === 2) {
         throw new Error(`Audio capture exited with code ${result.code}`);
@@ -528,6 +541,11 @@ class Recording {
       const vad = this.vad;
       if (!vad) throw new Error("VAD is unavailable");
       while (spool.backlog && !this.failure) {
+        if (this.abortDrain || (this.controller.signal.aborted && !this.offline && spool.backlog > this.lagFrames)) {
+          this.incomplete = true;
+          this.warn("STOP_SKIPPED_BACKLOG", "仍有积压未转写完，原声已优先保存，请用「会后补转」补全。");
+          break;
+        }
         const frame = await spool.next();
         const probabilities = await vad.processFrame(frame);
         if (this.active?.failed) this.resetFailedSegment();
@@ -535,7 +553,7 @@ class Recording {
         this.setVad(this.segmenter.vadState);
         if (!this.logFailed) await this.log.flush().catch((error: unknown) => this.logFailure(error));
       }
-      if (this.overflow) {
+      if (this.overflow && !spool.backlog) {
         this.overflow = false;
         this.warn("ASR_CAUGHT_UP", "转写队列已追平。");
       }
@@ -644,7 +662,8 @@ class Recording {
       await Promise.race([
         segment.session.finish(),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("Timed out waiting for final transcription")), this.offline ? ASR_FINISH_TIMEOUT_MS : 30_000);
+          const timeoutMs = this.abortDrain ? 4_000 : this.offline ? ASR_FINISH_TIMEOUT_MS : 30_000;
+          timer = setTimeout(() => reject(new Error("Timed out waiting for final transcription")), timeoutMs);
         }),
       ]);
     } catch (error) {
@@ -756,11 +775,19 @@ class Scheduler {
     }
   }
 
+  private markEngineReady(): void {
+    if (this.shutdownSignal.signal.aborted || this.recovery) return;
+    this.warmupFailure = undefined;
+    if (!this.warmedUp) {
+      this.warmedUp = true;
+      this.ws.broadcast({ type: "warmup", ready: true });
+    }
+  }
+
   private warmUp(): void {
     this.warmupFailure = undefined;
     void startAdapter(this.adapter).then(() => {
-      this.warmedUp = true;
-      this.ws.broadcast({ type: "warmup", ready: true });
+      this.markEngineReady();
     }).catch((error: unknown) => {
       if (!this.shutdownSignal.signal.aborted) {
         this.warmupFailure = "引擎预热失败，请检查模型。" + errorText(error);
@@ -813,7 +840,7 @@ class Scheduler {
       this.proof.close();
       this.recovery?.controller.abort();
       await this.recovery?.task;
-      await this.stopRecording();
+      await this.stopRecording(true);
       await this.devicesTask?.catch(() => {});
       await this.ws.close();
     } finally {
@@ -981,6 +1008,7 @@ class Scheduler {
         if (this.state.state !== "stopping") this.setState(state ?? this.state.state, vad);
       },
       frameMs,
+      () => this.markEngineReady(),
     );
     this.recording = recording;
     this.setState("starting");
@@ -1000,10 +1028,10 @@ class Scheduler {
     return this.recordingTask;
   }
 
-  private async stopRecording(): Promise<void> {
+  private async stopRecording(immediate = false): Promise<void> {
     if (this.recording) {
       this.setState("stopping", this.state.vad);
-      this.recording.stop();
+      this.recording.stop(immediate);
       await this.recordingTask;
     }
     this.setState("idle");

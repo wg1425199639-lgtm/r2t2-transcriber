@@ -21,10 +21,10 @@ export function cutAfter(frames: Window[], remainingMs: number): number {
       const l = frames[i - 1 - j], r = frames[i + j];
       if (!l || !r) break;
       const peak = Math.max(l.power, r.power);
-      const penalty = Math.log10(1 + peak) + Math.max(l.speech, r.speech);
+      const penalty = 0.6 * Math.log10(1 + peak) + 3 * Math.max(l.speech, r.speech);
       score += (9 - penalty) / (1 + j);
     }
-    score += 12 * i / frames.length;
+    score += 3 * i / frames.length;
     if (score > best) { best = score; cut = i; }
   }
   return cut;

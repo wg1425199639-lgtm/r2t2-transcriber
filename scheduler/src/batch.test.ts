@@ -40,6 +40,13 @@ describe("offline segmentation", () => {
     expect(cut).toBeGreaterThan(610);
     expect(cut).toBeLessThan(628);
   });
+  it("still cuts inside a pause under noisy conference room ambient floor", () => {
+    const frames = Array.from({ length: BATCH_MAX_MS / VAD_WINDOW_MS }, (_, i) =>
+      i >= 500 && i < 518 ? { power: 340_000, speech: 0.05 } : { power: 4_300_000, speech: 0.9 });
+    const cut = cutAfter(frames, 45000);
+    expect(cut).toBeGreaterThan(500);
+    expect(cut).toBeLessThan(518);
+  });
   it("does not request text for silence", async () => {
     expect((await segment(Buffer.alloc(BATCH_MAX_BYTES), 0)).map((p) => p.voiced)).toEqual([false]);
   });

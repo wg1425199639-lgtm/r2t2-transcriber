@@ -88,7 +88,10 @@ export class SessionStore {
     this.snapshot.proofEnabled = !this.overlay;
     try { if (localStorage.getItem("r2t2.proof") === "off") this.snapshot.proofEnabled = false; } catch { /* Optional preference. */ }
     this.unsubscribeClient = [
-      client.onStatusChange((connectionStatus) => this.update({ connectionStatus })),
+      client.onStatusChange((connectionStatus) => this.update({
+        connectionStatus,
+        ...(connectionStatus === "connected" && this.snapshot.lastError?.code === "WS_ERROR" ? { lastError: null } : {}),
+      })),
       client.onMessage((message) => this.receive(message)),
       client.onError((error) => this.update({ lastError: { code: "WS_ERROR", msg: error.message } })),
     ];
@@ -247,7 +250,12 @@ export class SessionStore {
   private receive(message: ServerMessage): void {
     switch (message.type) {
       case "hello.ok":
-        this.updateSessionState(message.state, { engine: message.engine, recovery: undefined, recoveryFiles: undefined });
+        this.updateSessionState(message.state, {
+          engine: message.engine,
+          recovery: undefined,
+          recoveryFiles: undefined,
+          ...(this.snapshot.lastError?.code === "WS_ERROR" ? { lastError: null } : {}),
+        });
         break;
       case "state":
         this.updateSessionState(message.state, { vadState: message.vad });
@@ -260,7 +268,10 @@ export class SessionStore {
         });
         break;
       case "recovery.status":
-        this.update({ recovery: message });
+        this.update({
+          recovery: message,
+          ...(message.phase === "running" && this.snapshot.lastError?.code === "RECOVERY_BUSY" ? { lastError: null } : {}),
+        });
         break;
       case "proof.status":
         this.update({ proofStatus: message.status });

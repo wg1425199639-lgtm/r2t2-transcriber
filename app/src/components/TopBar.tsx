@@ -34,6 +34,8 @@ export function TopBar({
   const [channel, setChannel] = useState(0);
   const [fallback, setFallback] = useState(true);
   const input = devices.find(d => d.id === source.deviceId && d.kind === "input");
+  const maxChannel = Math.min(input?.channels ?? 0, 256);
+  const activeChannel = channel <= maxChannel ? channel : 0;
   const canFallback = !!input && !input.builtIn && devices.some(d => d.builtIn);
   const notice = lastError ?? [...warnings].reverse().find(w => w.code === "AUDIO_ONLY" || w.code === "BACKUP_MIC") ?? warnings.at(-1);
   const [startedAtMs, setStartedAtMs] = useState<number | null>(null);
@@ -65,14 +67,18 @@ export function TopBar({
     return () => window.clearInterval(timer);
   }, [startedAtMs, stoppingAction]);
 
+  useEffect(() => {
+    if (channel > maxChannel) setChannel(0);
+  }, [channel, maxChannel]);
+
   const toggleRecording = useCallback(() => {
     if (actionDisabled) return;
     if (captureActive) {
       sessionStore.stopSession();
     } else {
-      sessionStore.startSession(source.source, source.deviceId, 160, input ? channel : undefined, canFallback && fallback);
+      sessionStore.startSession(source.source, source.deviceId, 160, input ? activeChannel : undefined, canFallback && fallback);
     }
-  }, [actionDisabled, captureActive, source, input, channel, canFallback, fallback]);
+  }, [actionDisabled, captureActive, source, input, activeChannel, canFallback, fallback]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -103,17 +109,42 @@ export function TopBar({
         <PanelLeft size={16} strokeWidth={1.5} className="text-[var(--text-2)]" />
       </Button>
       <SourcePicker devices={devices} value={source} onChange={next => { setSource(next); setChannel(0); }} disabled={captureActive} />
-      {!captureActive && <button className="text-xs shrink-0" onClick={() => sessionStore.refreshDevices()}>刷新音源</button>}
+      {!captureActive && (
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          className="h-8 shrink-0 whitespace-nowrap px-2 text-xs text-[var(--text-2)] hover:text-[var(--text)]"
+          onClick={() => sessionStore.refreshDevices()}
+        >
+          刷新音源
+        </Button>
+      )}
       {input && (input.channels ?? 2) > 1 && (
-        <select aria-label="输入声道" className="bg-[var(--bg-elevated)] text-xs" disabled={captureActive}
-          value={channel} onChange={e => setChannel(Number(e.target.value))}>
+        <select
+          aria-label="输入声道"
+          className="h-8 shrink-0 rounded-[8px] border border-[var(--border)] bg-[var(--bg-elevated)] px-2 text-xs text-[var(--text)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] disabled:opacity-50"
+          disabled={captureActive}
+          value={activeChannel}
+          onChange={e => setChannel(Number(e.target.value))}
+        >
           <option value={0}>混合 1+2</option>
-          {Array.from({length: Math.min(input.channels ?? 2, 256)}, (_, i) =>
-            <option key={i} value={i+1}>声道 {i+1}</option>)}
+          {Array.from({ length: Math.min(input.channels ?? 2, 256) }, (_, i) =>
+            <option key={i} value={i + 1}>声道 {i + 1}</option>)}
         </select>
       )}
-      {canFallback && <label className="text-xs shrink-0"><input type="checkbox" checked={fallback} disabled={captureActive}
-        onChange={e => setFallback(e.target.checked)} /> 故障转内置麦</label>}
+      {canFallback && (
+        <label className="flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[8px] px-1.5 text-xs text-[var(--text-2)] hover:text-[var(--text)]">
+          <input
+            type="checkbox"
+            className="accent-[var(--accent)]"
+            checked={fallback}
+            disabled={captureActive}
+            onChange={e => setFallback(e.target.checked)}
+          />
+          故障转内置麦
+        </label>
+      )}
       <LevelMeter
         level={level}
         connectionStatus={connectionStatus}
