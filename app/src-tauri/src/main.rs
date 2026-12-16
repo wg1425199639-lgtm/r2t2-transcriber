@@ -51,9 +51,7 @@ impl Scheduler {
         if let Some((directory, bundled)) = directory {
             command.current_dir(directory);
             if bundled && env::var_os("DATA_DIR").is_none() {
-                let data = app_data_dir
-                    .ok_or_else(|| io::Error::other("Application data directory was not found"))?
-                    .join("data");
+                let data = bundled_data_dir(app_data_dir)?;
                 fs::create_dir_all(&data)?;
                 command.env("DATA_DIR", data);
             }
@@ -203,6 +201,41 @@ fn signal(pid: i32, number: i32) {
         if error.raw_os_error() != Some(3) {
             eprintln!("Could not signal scheduler ({pid}): {error}");
         }
+    }
+}
+
+fn bundled_data_dir(app_data_dir: Option<&Path>) -> io::Result<PathBuf> {
+    app_data_dir
+        .map(|path| path.join("data"))
+        .ok_or_else(|| io::Error::other("Application data directory was not found"))
+}
+
+// Match scheduler/src/config.ts, including relative overrides resolved from the child cwd.
+fn recordings_dir(app: &tauri::AppHandle) -> io::Result<PathBuf> {
+    let resources = app.path().resource_dir().ok();
+    let scheduler = scheduler_directory(resources.as_deref());
+    let data = match (env::var_os("DATA_DIR").filter(|v| !v.is_empty()), scheduler) {
+        (Some(path), Some((cwd, _))) => cwd.join(path),
+        (Some(path), None) => env::current_dir()?.join(path),
+        (None, Some((cwd, false))) => cwd.join("../data"),
+        (None, _) => bundled_data_dir(app.path().app_data_dir().ok().as_deref())?,
+    };
+    Ok(data.join("sessions"))
+}
+
+#[tauri::command]
+async fn open_recordings_folder(app: tauri::AppHandle) -> Result<(), String> {
+    let dir = recordings_dir(&app).map_err(|_| "无法确定录音文件夹位置。".to_string())?;
+    let fallback = || format!("无法打开录音文件夹，请检查目录及权限。\n{}", dir.display());
+    fs::create_dir_all(&dir).map_err(|_| fallback())?;
+    let status = Command::new("/usr/bin/open")
+        .arg(&dir)
+        .status()
+        .map_err(|_| fallback())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(fallback())
     }
 }
 
@@ -365,6 +398,7 @@ fn main() {
     let app = tauri::Builder::default()
         .manage(Scheduler::default())
         .invoke_handler(tauri::generate_handler![
+            open_recordings_folder,
             reveal_in_finder,
             write_export_file,
             toggle_overlay_window,

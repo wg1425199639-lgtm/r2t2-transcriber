@@ -17,6 +17,21 @@ export function RecoveryPanel() {
   const [expanded, setExpanded] = useState(false);
   const [selection, setSelection] = useState("");
   const [showPath, setShowPath] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const [folderError, setFolderError] = useState("");
+
+  async function openRecordings() {
+    setOpening(true);
+    setFolderError("");
+    try {
+      await invoke("open_recordings_folder");
+    } catch (error) {
+      setFolderError(typeof error === "string" ? error : "无法打开录音文件夹，请在桌面应用中重试。");
+    } finally {
+      setOpening(false);
+    }
+  }
+
   const busy = recovery?.phase === "running";
   const available = connectionStatus === "connected" && (sessionState === "idle" || sessionState === "error");
   const selected = busy ? recovery.id : selection || recoveryFiles?.[0]?.id;
@@ -37,6 +52,12 @@ export function RecoveryPanel() {
 
   return (
     <section className="shrink-0 border-t border-divider px-3 py-2 text-xs">
+      <Button variant="ghost" size="sm" className="w-full justify-start px-0 text-[13px]"
+        title="在访达中查看原始录音。录音或补转期间请勿移动正在使用的文件。"
+        disabled={opening} onClick={openRecordings}>
+        <FolderOpen aria-hidden="true" />打开录音文件夹
+      </Button>
+      {folderError && <p role="alert" className="select-text whitespace-pre-wrap break-all py-1 text-[var(--danger)]">{folderError}</p>}
       <button className="flex w-full items-center gap-2 py-1.5 text-[13px] font-medium disabled:opacity-50"
         aria-expanded={expanded} disabled={!available && !expanded} onClick={() => setExpanded(!expanded)}>
         <History size={15} />会后补转
