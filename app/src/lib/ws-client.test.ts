@@ -339,6 +339,8 @@ it("checks ongoing speech, exports the selected view and remembers individual re
   const result = { type: "proof.result", requestId: 1, edits: [{ offset, from: "步", to: "布" }] } as const;
   emit({ ...result, edits: [...result.edits] });
   expect(store.getSnapshot().segments[0].text).toContain("发步会");
+  expect(store.exportSegments()[0].text).toContain("发步会");
+  store.acceptEdit(store.getSnapshot().segments[0], offset);
   expect(store.exportSegments()[0].text).toContain("发布会");
   store.setProofEnabled(false);
   expect(store.exportSegments()[0].text).toContain("发步会");
@@ -387,7 +389,7 @@ it("clears transient WS_ERROR after reconnecting and receiving hello.ok", () => 
   store.dispose();
 });
 
-it("sends sentence-end LLM checks with context, retroactively updates previous segment, supports multi-char undo, and falls back on error", () => {
+it("sends sentence-end LLM checks with context, protects previous segment, supports multi-char undo, and falls back on error", () => {
   vi.stubGlobal("localStorage", { getItem: () => null, setItem: vi.fn() });
   const store = new SessionStore(client);
   store.connect();
@@ -437,8 +439,10 @@ it("sends sentence-end LLM checks with context, retroactively updates previous s
   });
 
   const exported = store.exportSegments();
-  expect(exported[0].text).toBe("政策以及领导的人名不出错");
-  expect(exported[1].text).toBe("已经吃了36G了");
+  expect(exported[0].text).toBe("政策以及领导的人民不出错");
+  expect(exported[1].text).toBe("已经吃了三十六局了");
+  store.acceptEdit(store.getSnapshot().segments.at(-1)!, 4);
+  expect(store.exportSegments()[1].text).toBe("已经吃了36G了");
 
   // Undo multi-char edit restores original text.
   const seg2 = store.getSnapshot().segments.at(-1)!;

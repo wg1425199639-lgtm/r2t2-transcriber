@@ -951,8 +951,7 @@ class Scheduler {
         const hw = this.hotwords.get();
         const knowledge = this.knowledge.retrieve({
           current: message.current,
-          previous: message.previous,
-          context: message.context,
+          context: [...message.context, message.previous ?? ""],
           hotwords: hw.hotwords,
         });
         this.proofLlm.submit({

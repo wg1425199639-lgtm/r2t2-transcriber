@@ -27,20 +27,15 @@ describe("proof-llm parsing and diff guardrails", () => {
     });
   });
 
-  it("extracts real-world contextual and cross-script ASR edits", () => {
+  it("keeps short substitutions and rejects numeric and cross-script rewrites", () => {
     expect(extractSpanEdits("政策以及领导的人民不出错", "政策以及领导的人名不出错")).toEqual([
       { offset: 8, from: "民", to: "名" },
     ]);
-    expect(extractSpanEdits("这个发言稿其实一八是定稿可能都是在开始之前。", "这个发言稿其实一般是定稿可能都是在开始之前。")).toEqual([
-      { offset: 8, from: "八", to: "般" },
-    ]);
-    expect(extractSpanEdits("已经吃了三十六局了。", "已经吃了36G了。")).toEqual([
-      { offset: 4, from: "三十六局", to: "36G" },
-    ]);
-    // Repeated-character substitution must preserve exact length ("食物五" -> "十五五", not "十五").
-    expect(extractSpanEdits("今年是食物五规划开局之年", "今年是十五五规划开局之年")).toEqual([
-      { offset: 3, from: "食物", to: "十五" },
-    ]);
+    expect(extractSpanEdits("这个发言稿其实一八是定稿可能都是在开始之前。", "这个发言稿其实一般是定稿可能都是在开始之前。")).toEqual([]);
+    expect(extractSpanEdits("已经吃了三十六局了。", "已经吃了36G了。")).toEqual([]);
+    expect(extractSpanEdits("已经吃了三十六局了", "已经吃了三十六句了")).toEqual([]);
+    expect(extractSpanEdits("没有新增项目", "已有新增项目")).toEqual([]);
+    expect(extractSpanEdits("今年是食物五规划开局之年", "今年是十五五规划开局之年")).toEqual([]);
   });
 
   it("blocks digit alterations, paraphrases, filler deletions, and protected hotwords", () => {
@@ -94,7 +89,7 @@ describe("proof-llm parsing and diff guardrails", () => {
 });
 
 describe("ProofLlmService against local OpenAI-compatible server", () => {
-  it("auto-detects model, returns current and retroactive previous edits, and handles failure", async () => {
+  it("auto-detects model, uses read-only context, and handles failure", async () => {
     let failMode: "none" | "error" | "truncated" = "none";
     let lastMaxTokens = 0;
     let lastUserContent = "";
@@ -143,7 +138,7 @@ describe("ProofLlmService against local OpenAI-compatible server", () => {
                 reasoning_content: "核对上下文",
                 content: JSON.stringify({
                   previous: "政策以及领导的人名不出错",
-                  current: "这个发言稿其实一般是定稿",
+                  current: "今天的新闻发布会",
                 }),
               },
             }],
@@ -175,7 +170,7 @@ describe("ProofLlmService against local OpenAI-compatible server", () => {
         service.submit({
           context: ["今天聊一聊语音转写"],
           previous: "政策以及领导的人民不出错",
-          current: "这个发言稿其实一八是定稿",
+          current: "今天的新闻发步会",
           hotwords: [],
           background: "",
           knowledge: [
@@ -189,8 +184,8 @@ describe("ProofLlmService against local OpenAI-compatible server", () => {
       expect(lastUserContent).toContain("新质生产力（先进生产力质态）");
       expect(okResult).toEqual({
         ok: true,
-        previousEdits: [{ offset: 8, from: "民", to: "名" }],
-        currentEdits: [{ offset: 8, from: "八", to: "般" }],
+        previousEdits: [],
+        currentEdits: [{ offset: 6, from: "步", to: "布" }],
       });
 
       failMode = "truncated";

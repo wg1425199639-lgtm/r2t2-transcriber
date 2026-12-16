@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronDown, FolderOpen, History } from "lucide-react";
 import { useEffect, useState } from "react";
-import { sessionStore, useSessionStore } from "../store/session";
+import { sessionStore, useControls } from "../store/session";
 import { Button } from "./ui/button";
 
 const dateFormat = new Intl.DateTimeFormat("zh-CN", {
@@ -13,7 +13,7 @@ function duration(seconds: number): string {
 }
 
 export function RecoveryPanel() {
-  const { recovery, recoveryFiles, warmedUp, lastError, sessionState, connectionStatus, hotwords, background } = useSessionStore();
+  const { recovery, recoveryFiles, warmedUp, lastError, sessionState, connectionStatus, hotwords, background } = useControls();
   const [expanded, setExpanded] = useState(false);
   const [selection, setSelection] = useState("");
   const [showPath, setShowPath] = useState(false);

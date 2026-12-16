@@ -1,6 +1,6 @@
 import { Captions, Lock, LockOpen, PanelLeft } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { sessionStore, useSessionStore } from "../store/session";
+import { sessionStore, useControls } from "../store/session";
 import { LevelMeter } from "./LevelMeter";
 import { SourcePicker } from "./SourcePicker";
 import type { SourceSelection } from "./SourcePicker";
@@ -29,7 +29,7 @@ export function TopBar({
   onToggleOverlay,
   onToggleOverlayClickThrough,
 }: TopBarProps) {
-  const { connectionStatus, devices, sessionState, warnings, lastError, warmedUp, recovery } = useSessionStore();
+  const { connectionStatus, devices, sessionState, warnings, lastError, warmedUp, recovery } = useControls();
   const [source, setSource] = useState<SourceSelection>({ source: "system" });
   const [channel, setChannel] = useState(0);
   const [fallback, setFallback] = useState(true);

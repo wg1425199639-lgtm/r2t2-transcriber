@@ -7,6 +7,7 @@ interface SegmentProps {
   segment: TranscriptSegment;
   hotwords: readonly string[];
   isPlaying?: boolean;
+  onAccept?: (segment: TranscriptSegment, offset: number) => void;
   onUndo?: (segment: TranscriptSegment, offset: number) => void;
   onTogglePlay?: (segment: TranscriptSegment) => void;
   onToggleBookmark?: (segmentId: number, startedAtMs: number) => void;
@@ -19,7 +20,7 @@ export function formatTimestamp(tsMs: number): string {
     .join(":");
 }
 
-export const Segment = memo(function Segment({ segment, hotwords, onUndo, isPlaying = false, onTogglePlay, onToggleBookmark }: SegmentProps) {
+export const Segment = memo(function Segment({ segment, hotwords, onUndo, onAccept, isPlaying = false, onTogglePlay, onToggleBookmark }: SegmentProps) {
   const { active, bookmarked = false, segmentId, startedAtMs, text } = segment;
   const committed = useRef({ active: false, text: "", fadeFrom: 0, hotwords });
   const previous = committed.current;
@@ -88,7 +89,7 @@ export const Segment = memo(function Segment({ segment, hotwords, onUndo, isPlay
           {parts.map((part) => {
             const start = offset;
             offset += part.text.length;
-            const edits = onUndo && segment.edits?.filter(e => !e.undone && e.offset >= start && e.offset + e.from.length <= offset);
+            const edits = onUndo && segment.edits?.filter(e => !e.undone && !e.pending && e.offset >= start && e.offset + e.from.length <= offset);
             if (onUndo && edits?.length) {
               let cursor = start;
               return <Fragment key={start}>{edits.map(edit => {
@@ -117,12 +118,23 @@ export const Segment = memo(function Segment({ segment, hotwords, onUndo, isPlay
           })}
           {active && <span aria-hidden="true" className="transcript-caret" />}
         </p>
+        {onAccept && onUndo && segment.edits?.map(edit => edit.pending && !edit.undone && (
+          <span key={edit.offset} className="mr-2 inline-flex select-none items-center gap-2 rounded-md border border-divider px-2 py-1 text-xs">
+            <button type="button" className="cursor-pointer text-primary hover:underline"
+              title={text.slice(Math.max(0, edit.offset - 10), edit.offset + edit.from.length + 10)}
+              onClick={() => onAccept(segment, edit.offset)}>{edit.from} → {edit.to} · 采纳</button>
+            <button type="button" className="cursor-pointer text-muted-foreground hover:text-foreground"
+              onClick={() => onUndo(segment, edit.offset)}>忽略</button>
+          </span>
+        ))}
+
       </div>
     </div>
   );
 }, (previous, next) =>
   previous.segment === next.segment
   && previous.isPlaying === next.isPlaying
+  && previous.onAccept === next.onAccept
   && previous.onUndo === next.onUndo
   && previous.onTogglePlay === next.onTogglePlay
   && previous.onToggleBookmark === next.onToggleBookmark

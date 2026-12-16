@@ -51,3 +51,15 @@ it("renders multi-character span edits and restores the full original phrase on 
   fireEvent.click(screen.getByTitle("原文「三十六局」，点击还原"));
   expect(undo).toHaveBeenCalledWith(segment, 4);
 });
+
+it("keeps pending edits out of the paragraph until explicitly accepted", () => {
+  const segment = { segmentId: 1, startedAtMs: 1, active: false, text: "新闻发步会",
+    edits: [{ offset: 3, from: "步", to: "布", pending: true }] };
+  const accept = vi.fn(), ignore = vi.fn();
+  const { container } = render(<Segment segment={segment} hotwords={[]} onAccept={accept} onUndo={ignore} />);
+  expect(container.querySelector("p")?.textContent).toBe("新闻发步会");
+  fireEvent.click(screen.getByText(/采纳/));
+  expect(accept).toHaveBeenCalledWith(segment, 3);
+  fireEvent.click(screen.getByText("忽略"));
+  expect(ignore).toHaveBeenCalledWith(segment, 3);
+});

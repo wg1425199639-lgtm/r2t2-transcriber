@@ -2,13 +2,13 @@ import { ObsCaptionPanel } from "./ObsCaptionPanel";
 import { ProofLlmPanel } from "./ProofLlmPanel";
 import { RecoveryPanel } from "./RecoveryPanel";
 import { version } from "../../package.json";
-import { sessionStore, useSessionStore } from "../store/session";
+import { sessionStore, useControls } from "../store/session";
 import { ExportPanel } from "./ExportPanel";
 import type { ExportPanelProps } from "./ExportPanel";
 import { HotwordEditor } from "./HotwordEditor";
 
 export function Sidebar(props: ExportPanelProps) {
-  const { hotwords, background, appliesFromSegment } = useSessionStore();
+  const { hotwords, background, appliesFromSegment } = useControls();
 
   return (
     <aside aria-label="侧边栏" className="relative isolate overflow-hidden shrink-0 w-[240px] select-none flex flex-col border-r border-[var(--border)] bg-[var(--bg-sidebar)] backdrop-blur-[24px] backdrop-saturate-[1.2]">

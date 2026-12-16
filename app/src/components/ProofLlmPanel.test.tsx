@@ -33,7 +33,7 @@ it("displays local knowledge base status, triggers hot reload, and clears draft 
       pinyinReady: true,
     },
   };
-  vi.spyOn(session, "useSessionStore").mockReturnValue(snapshot);
+  vi.spyOn(session, "useControls").mockReturnValue(snapshot);
 
   render(<ProofLlmPanel />);
   fireEvent.click(screen.getByText("小模型校对"));

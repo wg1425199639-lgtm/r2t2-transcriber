@@ -20,7 +20,7 @@ it("selects a recording, shows progress and allows cancellation", () => {
       { id: "two", saved: 100000, seconds: 60, pending: true },
     ],
   };
-  const hook = vi.spyOn(session, "useSessionStore").mockReturnValue(snapshot);
+  const hook = vi.spyOn(session, "useControls").mockReturnValue(snapshot);
   const { rerender } = render(<RecoveryPanel />);
   fireEvent.click(screen.getByText("会后补转"));
   expect(list).toHaveBeenCalledOnce();
@@ -38,7 +38,7 @@ it("selects a recording, shows progress and allows cancellation", () => {
 
 it("opens the recordings directory independently of the recovery list and allows retry", async () => {
   const list = vi.spyOn(session.sessionStore, "listRecordings").mockReturnValue(true);
-  vi.spyOn(session, "useSessionStore").mockReturnValue({
+  vi.spyOn(session, "useControls").mockReturnValue({
     ...session.sessionStore.getSnapshot(), sessionState: "running", connectionStatus: "connected",
   });
   const open = vi.mocked(invoke).mockRejectedValueOnce("无法打开录音文件夹").mockResolvedValueOnce(undefined);

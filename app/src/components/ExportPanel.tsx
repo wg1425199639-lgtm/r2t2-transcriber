@@ -1,4 +1,4 @@
-import { sessionStore, useSessionStore } from "../store/session";
+import { sessionStore, useControls } from "../store/session";
 import { Button } from "./ui/button";
 
 const exportButtonClass = "h-8 rounded-[8px] border border-[var(--border)] bg-[var(--bg-elevated)] text-[13px] text-[var(--text)] hover:bg-[var(--bg)] enabled:hover:bg-[var(--bg)]";
@@ -22,7 +22,7 @@ export function ExportPanel({
   onRevealExport,
   notice,
 }: ExportPanelProps) {
-  const { recordingStart, includePrevious } = useSessionStore();
+  const { recordingStart, includePrevious } = useControls();
   const filename = lastExportPath?.split(/[/\\]/).pop();
 
   return (

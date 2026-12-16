@@ -25,8 +25,9 @@ export class ProofService {
       const child = this.child = fork(new URL("./proof-child.js", import.meta.url), [dir], {
         stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: [],
       });
-      child.once("error", this.fail);
-      child.once("exit", this.fail);
+      const onFailure = () => { if (this.child === child) this.fail(); };
+      child.once("error", onFailure);
+      child.once("exit", onFailure);
       this.timer = setTimeout(this.fail, 20000);
       child.on("message", (reply: "ready" | Edit[]) => {
         if (this.child !== child) return;

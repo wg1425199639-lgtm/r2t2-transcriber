@@ -6,10 +6,10 @@ type Message<T extends ServerMessage["type"]> = Extract<ServerMessage, { type: T
 type StartSession = Extract<ClientMessage, { type: "session.start" }>;
 type Diagnostic = Pick<Message<"error">, "code" | "msg">;
 
-type Edit = Message<"proof.result">["edits"][number] & { undone?: boolean };
+type Edit = Message<"proof.result">["edits"][number] & { undone?: boolean; pending?: boolean };
 
 export function displayedText(segment: TranscriptSegment): string {
-  const active = segment.edits?.filter(e => !e.undone);
+  const active = segment.edits?.filter(e => !e.undone && !e.pending);
   if (!active?.length) return segment.text;
   let out = "";
   let cursor = 0;
@@ -86,14 +86,15 @@ export class SessionStore {
     warnings: [],
     lastError: null,
   };
+  private controls: Omit<SessionSnapshot, "segments" | "level"> = this.snapshot;
   private lastTextAt = 0;
   private proofTimer?: ReturnType<typeof setTimeout>;
   private proofId = 0;
+  private retryLlmAt = 0;
   private readonly checks = new Map<number, { segmentId: number; startedAtMs: number; base: number; text: string }>();
   private readonly lastProofChecked = new Map<number, string>();
   private readonly llmChecks = new Map<number, {
     current: { segmentId: number; startedAtMs: number; text: string };
-    previous?: { segmentId: number; startedAtMs: number; text: string };
   }>();
   private readonly overlay = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("view") === "overlay";
   private readonly listeners = new Set<() => void>();
@@ -116,6 +117,8 @@ export class SessionStore {
   }
 
   getSnapshot = (): SessionSnapshot => this.snapshot;
+
+  getControls = () => this.controls;
 
   getLevel = (): SessionSnapshot["level"] => this.snapshot.level;
 
@@ -205,6 +208,14 @@ export class SessionStore {
     if (enabled && last?.active) this.scheduleCheck(last.segmentId, false);
   };
 
+  acceptEdit = (segment: TranscriptSegment, offset: number): void => {
+    const segments = this.snapshot.segments.map(item => item === segment ? {
+      ...item, edits: item.edits?.map(edit => edit.offset === offset && !edit.undone
+        ? { ...edit, pending: false } : edit),
+    } : item);
+    this.update({ segments });
+  };
+
   undoEdit = (segment: TranscriptSegment, offset: number): void => {
     const segments = this.snapshot.segments.map(item => item === segment ? {
       ...item, edits: item.edits?.map(edit => edit.offset === offset ? { ...edit, undone: true } : edit),
@@ -237,7 +248,7 @@ export class SessionStore {
       this.lastProofChecked.set(segmentId, text);
       if (final) this.lastProofChecked.delete(segmentId);
       const requestId = ++this.proofId;
-      this.checks.delete(requestId - 4);
+      if (this.checks.size >= 4) this.checks.delete(this.checks.keys().next().value!);
       this.checks.set(requestId, { segmentId, startedAtMs: segment.startedAtMs, base: segment.text.length - text.length, text });
       this.client.send({ type: "proof.check", text, final, requestId });
     };
@@ -256,6 +267,10 @@ export class SessionStore {
     const segment = this.snapshot.segments[index];
     if (!segment || segment.text.trim().length < 2 || segment.text.length > 400) return false;
 
+    if (this.snapshot.proofLlm.status === "error") {
+      if (Date.now() < this.retryLlmAt) return false;
+      this.retryLlmAt = Date.now() + 30000;
+    }
     const prior: TranscriptSegment[] = [];
     for (let i = index - 1; i >= this.snapshot.recordingStart && prior.length < 3; i--) {
       const candidate = this.snapshot.segments[i];
@@ -265,19 +280,18 @@ export class SessionStore {
     const context = prior
       .slice(previous ? 1 : 0, previous ? 3 : 2)
       .reverse()
-      .map(item => displayedText(item).slice(0, 400));
+      .map(item => item.text.slice(-96));
 
     const requestId = ++this.proofId;
-    this.llmChecks.delete(requestId - 8);
+    if (this.llmChecks.size >= 8) this.llmChecks.delete(this.llmChecks.keys().next().value!);
     this.llmChecks.set(requestId, {
       current: { segmentId: segment.segmentId, startedAtMs: segment.startedAtMs, text: segment.text },
-      ...(previous ? { previous: { segmentId: previous.segmentId, startedAtMs: previous.startedAtMs, text: previous.text } } : {}),
     });
     return this.client.send({
       type: "proof.llm.check",
       requestId,
       context,
-      ...(previous ? { previous: previous.text } : {}),
+      ...(previous ? { previous: previous.text.slice(-96) } : {}),
       current: segment.text,
     });
   }
@@ -287,10 +301,9 @@ export class SessionStore {
     incoming: readonly Message<"proof.result">["edits"][number][],
     base: number,
     expectedText: string,
-    replaceActive: boolean,
   ): TranscriptSegment | null {
     if (!incoming.length || !segment.text.startsWith(expectedText, base)) return null;
-    let edits = segment.edits?.slice() ?? [];
+    const edits = segment.edits?.slice() ?? [];
     let changed = false;
     for (const edit of incoming) {
       const offset = base + edit.offset;
@@ -307,15 +320,8 @@ export class SessionStore {
         }
         return false;
       })) continue;
-      const overlapping = edits.filter(prev => prev.offset < end && prev.offset + prev.from.length > offset);
-      if (overlapping.some(prev => prev.undone)) continue;
-      if (overlapping.length) {
-        if (!replaceActive) continue;
-        if (overlapping.length === 1 && overlapping[0].offset === offset &&
-            overlapping[0].from === edit.from && overlapping[0].to === edit.to) continue;
-        edits = edits.filter(prev => !(prev.offset < end && prev.offset + prev.from.length > offset));
-      }
-      edits.push({ ...edit, offset });
+      if (edits.some(prev => prev.offset < end && prev.offset + prev.from.length > offset)) continue;
+      edits.push({ ...edit, offset, pending: true });
       changed = true;
     }
     if (!changed) return null;
@@ -331,7 +337,7 @@ export class SessionStore {
     const segments = this.snapshot.segments.slice();
     const segment = segments[index];
     if (!segment || segment.startedAtMs !== check.startedAtMs) return;
-    const updated = this.mergeSegmentEdits(segment, message.edits, check.base, check.text, false);
+    const updated = this.mergeSegmentEdits(segment, message.edits, check.base, check.text);
     if (!updated) return;
     segments[index] = updated;
     this.update({ segments });
@@ -345,28 +351,17 @@ export class SessionStore {
       this.scheduleCheck(check.current.segmentId, true);
       return;
     }
-    if (!message.currentEdits.length && !message.previousEdits.length) return;
+    if (!message.currentEdits.length) return;
+    const { segmentId, startedAtMs, text } = check.current;
+    const index = this.segmentProgress.get(segmentId)?.index;
+    if (index === undefined) return;
+    const item = this.snapshot.segments[index];
+    if (!item || item.startedAtMs !== startedAtMs || item.text !== text) return;
+    const updated = this.mergeSegmentEdits(item, message.currentEdits, 0, text);
+    if (!updated) return;
     const segments = this.snapshot.segments.slice();
-    let changed = false;
-    const applyOne = (
-      target: { segmentId: number; startedAtMs: number; text: string } | undefined,
-      edits: Message<"proof.llm.result">["currentEdits"],
-    ) => {
-      if (!target || !edits.length) return;
-      const mapped = this.segmentProgress.get(target.segmentId)?.index;
-      const index = mapped !== undefined && segments[mapped]?.startedAtMs === target.startedAtMs
-        ? mapped
-        : segments.findIndex(s => s.segmentId === target.segmentId && s.startedAtMs === target.startedAtMs);
-      if (index < 0) return;
-      const updated = this.mergeSegmentEdits(segments[index], edits, 0, target.text, true);
-      if (updated) {
-        segments[index] = updated;
-        changed = true;
-      }
-    };
-    applyOne(check.previous, message.previousEdits);
-    applyOne(check.current, message.currentEdits);
-    if (changed) this.update({ segments });
+    segments[index] = updated;
+    this.update({ segments });
   }
 
   clearTranscript = (): void => {
@@ -398,6 +393,10 @@ export class SessionStore {
 
   private update(patch: Partial<SessionSnapshot>): void {
     this.snapshot = { ...this.snapshot, ...patch };
+    if (Object.keys(patch).some(key => key !== "segments" && key !== "level")) {
+      const { segments: _segments, level: _level, ...controls } = this.snapshot;
+      this.controls = controls;
+    }
     for (const listener of this.listeners) listener();
   }
 
@@ -441,6 +440,7 @@ export class SessionStore {
       case "proof.llm.config": {
         const { type: _type, ...proofLlm } = message;
         if (!proofLlm.enabled) this.llmChecks.clear();
+        this.retryLlmAt = proofLlm.status === "error" ? Date.now() + 30000 : 0;
         this.update({ proofLlm });
         break;
       }
@@ -545,6 +545,7 @@ export class SessionStore {
         }
         this.update({ segments: segments.filter((_, position) => position !== index) });
       } else {
+        this.lastProofChecked.delete(segmentId);
         const usedLlm = this.scheduleLlmCheck(segmentId);
         if (usedLlm) {
           clearTimeout(this.proofTimer);
@@ -570,7 +571,9 @@ export class SessionStore {
     progress.index = index ?? segments.length;
     this.segmentProgress.set(segmentId, progress);
     if (message.type === "transcript.delta") this.scheduleCheck(segmentId, false);
-    this.update({ segments: index === undefined ? [...segments, next] : segments.map((segment, position) => position === index ? next : segment) });
+    const updated = segments.slice();
+    updated[index ?? updated.length] = next;
+    this.update({ segments: updated });
   }
 }
 
@@ -584,4 +587,8 @@ export function useSessionStore(store: SessionStore = sessionStore): SessionSnap
 
 export function useSessionLevel(store: SessionStore = sessionStore): SessionSnapshot["level"] {
   return useSyncExternalStore(store.subscribeLevel, store.getLevel, store.getLevel);
+}
+
+export function useControls(store: SessionStore = sessionStore) {
+  return useSyncExternalStore(store.subscribe, store.getControls, store.getControls);
 }

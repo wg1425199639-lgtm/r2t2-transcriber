@@ -1,6 +1,6 @@
 import { Check, ChevronDown, Copy, Tv } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { sessionStore, useSessionStore } from "../store/session";
+import { sessionStore, useControls } from "../store/session";
 import { Button } from "./ui/button";
 
 const OBS_CAPTION_URL = "http://127.0.0.1:47800/caption";
@@ -13,7 +13,7 @@ const FONT_OPTIONS = [
 ] as const;
 
 export function ObsCaptionPanel() {
-  const { captionStyle, connectionStatus } = useSessionStore();
+  const { captionStyle, connectionStatus } = useControls();
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const copyTimer = useRef<number | undefined>(undefined);

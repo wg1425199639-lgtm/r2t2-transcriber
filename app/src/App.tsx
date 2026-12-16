@@ -10,6 +10,8 @@ import { sessionStore, useSessionStore } from "./store/session";
 import type { TranscriptSegment } from "./store/session";
 
 const FONT_SIZES = [18, 20, 22, 24] as const;
+const MemoSidebar = memo(Sidebar);
+const MemoTopBar = memo(TopBar);
 const MemoTranscript = memo(Transcript);
 
 export function formatExportContent(segments: readonly TranscriptSegment[], format: "md" | "txt"): string {
@@ -138,6 +140,7 @@ export function App() {
       isPlaying={playingKey === segmentPreviewKey(segment)}
       onTogglePlay={handleTogglePlay}
       onToggleBookmark={sessionStore.toggleBookmark}
+      onAccept={proofEnabled ? sessionStore.acceptEdit : undefined}
       onUndo={proofEnabled ? sessionStore.undoEdit : undefined}
     />
   ), [hotwords, playingKey, handleTogglePlay, proofEnabled]);
@@ -222,7 +225,7 @@ export function App() {
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg)] text-[var(--text)]">
       <div className={sidebarCollapsed ? "hidden" : "flex shrink-0"}>
-        <Sidebar
+        <MemoSidebar
           onExportMarkdown={hasTranscript && !exporting ? exportMarkdown : undefined}
           onExportTxt={hasTranscript && !exporting ? exportTxt : undefined}
           onCopyAll={hasTranscript ? copyAll : undefined}
@@ -233,7 +236,7 @@ export function App() {
         />
       </div>
       <main className="flex min-w-0 flex-1 flex-col">
-        <TopBar
+        <MemoTopBar
           sidebarCollapsed={sidebarCollapsed}
           onToggleSidebar={toggleSidebar}
           overlayOpen={overlayOpen}

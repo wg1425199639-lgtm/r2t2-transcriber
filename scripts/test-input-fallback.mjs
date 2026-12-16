@@ -31,8 +31,20 @@ const closed=once(proc,'close');
 let ws;
 const timeout = setTimeout(()=>proc.kill('SIGTERM'),15000);
 try {
-  await once(proc.stderr,'data');
-  proc.stderr.pipe(process.stderr);
+  // Knowledge loading also logs to stderr before the socket is listening.
+  await new Promise((resolve, reject) => {
+    let log = "";
+    const onExit = () => reject(new Error("scheduler exited before listening"));
+    proc.once("close", onExit);
+    proc.stderr.on("data", chunk => {
+      process.stderr.write(chunk);
+      log = (log + chunk).slice(-2048);
+      if (log.includes("listening on port " + port)) {
+        proc.off("close", onExit);
+        resolve();
+      }
+    });
+  });
   ws = new WebSocket('ws://127.0.0.1:'+port+'/ws');
   const send = obj=>ws.send(JSON.stringify(obj));
   const events=[];

@@ -1,6 +1,6 @@
 import { BookOpen, ChevronDown, RefreshCw, Sparkles, Upload, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { sessionStore, useSessionStore } from "../store/session";
+import { sessionStore, useControls } from "../store/session";
 import { Button } from "./ui/button";
 
 const PRESETS = [
@@ -9,7 +9,7 @@ const PRESETS = [
 ] as const;
 
 export function ProofLlmPanel() {
-  const { proofLlm, proofLlmTest, proofLlmTesting, knowledge, connectionStatus } = useSessionStore();
+  const { proofLlm, proofLlmTest, proofLlmTesting, knowledge, connectionStatus } = useControls();
   const [expanded, setExpanded] = useState(false);
   const [enabled, setEnabled] = useState(false);
   const [baseUrl, setBaseUrl] = useState("http://127.0.0.1:1234/v1");
@@ -107,7 +107,7 @@ export function ProofLlmPanel() {
                 setSavedNotice("");
               }}
             />
-            启用句末纠错（含上一句回改）
+            启用句末建议（前文只读）
           </label>
 
           <div className="flex items-center gap-1.5">

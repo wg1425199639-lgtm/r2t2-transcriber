@@ -17,10 +17,10 @@ export function measureLevel(pcm: Buffer): { rmsDb: number; peakDb: number } {
   let sumSquares = 0;
   let peak = 0;
   for (let offset = 0; offset < completeBytes; offset += BYTES_PER_SAMPLE) {
-    const amplitude = Math.abs(pcm.readInt16LE(offset)) / FULL_SCALE;
+    const amplitude = Math.abs(pcm.readInt16LE(offset));
     sumSquares += amplitude * amplitude;
     peak = Math.max(peak, amplitude);
   }
 
-  return { rmsDb: toDb(Math.sqrt(sumSquares / sampleCount)), peakDb: toDb(peak) };
+  return { rmsDb: toDb(Math.sqrt(sumSquares / sampleCount) / FULL_SCALE), peakDb: toDb(peak / FULL_SCALE) };
 }

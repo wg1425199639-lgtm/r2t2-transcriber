@@ -15,7 +15,7 @@ export function TranscriptActions({ disabled, onClear }: { disabled: boolean; on
         <span>转写记录</span>
         {proofAvailable && (
           <label className="flex cursor-pointer items-center gap-1.5 text-foreground"
-            title="检查新转写；开启小模型校对后在每句结束时结合上下文纠错。关闭可查看、复制和导出原文，原声和日志始终保留。">
+            title="仅采纳后才修改正文和导出稿。关闭可查看、复制和导出原文，原声和日志始终保留。">
             <input type="checkbox" className="accent-[var(--accent)]" checked={!!proofEnabled}
               onChange={event => sessionStore.setProofEnabled(event.target.checked)} />
             实时校对
@@ -31,7 +31,7 @@ export function TranscriptActions({ disabled, onClear }: { disabled: boolean; on
         )}
         {!llmEnabled && proofStatus === "loading" && <span>校对加载中…</span>}
         {!llmEnabled && !hasEdits && (proofStatus === "failed" || proofStatus === "missing") && <span>校对不可用</span>}
-        {proofEnabled && hasEdits && <span>点下划线字还原</span>}
+        {proofEnabled && hasEdits && <span>点采纳生效，点下划线还原</span>}
       </div>
       <Button variant="ghost" size="sm" disabled={disabled} aria-haspopup="dialog"
         className="h-7 text-xs disabled:opacity-40 enabled:hover:text-[var(--danger)]"
