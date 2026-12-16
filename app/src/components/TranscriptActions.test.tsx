@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { Segment } from "./Segment";
 import { TranscriptActions } from "./TranscriptActions";
 
 afterEach(cleanup);
@@ -21,4 +22,17 @@ it("requires confirmation and offers a safe cancel path", () => {
   fireEvent.click(screen.getByText("确认清空"));
   expect(dialog.open).toBe(false);
   expect(clear).toHaveBeenCalledOnce();
+});
+
+
+it("shows the correction in place with a one-click path to the original", () => {
+  const undo = vi.fn();
+  const segment = { segmentId: 1, startedAtMs: 0, active: true, text: "新闻发步会开始了",
+    edits: [{ from: "步", to: "布", offset: 3 }] };
+  const { container, rerender } = render(<Segment segment={segment} hotwords={["新闻"]} onUndo={undo} />);
+  expect(container.querySelector("p")?.textContent).toBe("新闻发布会开始了");
+  fireEvent.click(screen.getByTitle("原文「步」，点击还原"));
+  expect(undo).toHaveBeenCalledWith(segment, 3);
+  rerender(<Segment segment={segment} hotwords={["新闻"]} />);
+  expect(container.querySelector("p")?.textContent).toBe("新闻发步会开始了");
 });

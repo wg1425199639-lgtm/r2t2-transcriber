@@ -12,14 +12,15 @@
 - **OBS 透明字幕源**。在 OBS 添加「浏览器」源，将 URL 设为 `http://127.0.0.1:47800/caption`。
 - **动态热词**。热词与背景词合计最多 250 字，修改后在下个转写分段生效。可从表格直接粘贴多行姓名和专名。补转读取启动时保存的热词，建议提前核对。
 - **重点打点与原声复核**。按 `⌘M` 为当前转写段落打点，Markdown 导出包含重点速览。点击时间戳可从对应的音频采样位置播放原声。
-
+- **实时校对（试用）**。带校对模型的发行版默认开启。右侧每约 800 毫秒检查新转写的最近 80 个字符，使用本机 CPU 上的 [MacBERT4CSC](https://huggingface.co/shibing624/macbert4csc-base-chinese) 和读音筛选，优先处理高置信度同音、近音单字。信息不足时会跳过，可能漏改或误改，不能判定说话者实际发音或事实真伪。请将姓名、机构和专业词加入热词。
+- **核对原文**。点虚线下划线字可还原，关闭「实时校对」可看原文并暂停检查。复制、TXT 和 Markdown 跟随当前视图。校对仅保留在本次窗口，重启恢复原始转写。原声、现场日志、悬浮字幕、OBS 字幕及会后补转保持原样。
 - **清空记录**。右侧「清空记录」会在确认后移除当前显示的文字和打点，保留原声、现场日志、已导出文件和热词。录制不会中断，后续内容仍可复制和导出。
 - **导出与复制范围**。连续录制时，历史段落仍留在工作台上。开始新录音后默认只导出及复制本次内容。如需合稿，请在导出区选择“全部可见记录”。这包括从上次启动恢复的可见文本。
 - **离线补转背压**。当本地引擎忙时，等待传输恢复后再发送下一帧，录音写入保持独立。若连接中断或超时，保留原件及待恢复提示。
 
 ### 快速补转
 
-1. 打开侧栏，在顶部确认版本为 v0.3.5。开始前请退出其他版本，避免连接到旧的调度服务。
+1. 打开侧栏，在顶部确认版本为 v0.3.6。开始前请退出其他版本，避免连接到旧的调度服务。
 2. 结束录音后，在「会后补转」里选取最近 50 条本地录音中的一条。异常中断的录音会标记「待恢复」。先核对当前热词，特别是姓名和机构名。
 3. 点击「开始补转」。可查看进度并取消。补转期间无法同时开始录音，结束后自动切回实时引擎。
 4. 点击「定位上次补转稿」查看结果。每次生成独立目录，位于 `~/Library/Application Support/com.r2t2.transcriber/data/补转/`。人名、数字、否定词和引语请对照原音核实。
@@ -30,7 +31,7 @@
 
 ### 方式一 · 下载 Release 安装镜像
 
-1. 从 [GitHub Releases](https://github.com/wg1425199639-lgtm/r2t2-transcriber/releases/tag/v0.3.5) 下载并打开 `R2T2-Transcriber-v0.3.5-macos-arm64.dmg`，将 **R2T2 Transcriber.app** 拖到 **Applications**。发行包内置 Node.js、调度服务、采集工具、推理引擎及 VAD 模型。
+1. 从 [GitHub Releases](https://github.com/wg1425199639-lgtm/r2t2-transcriber/releases/tag/v0.3.6) 下载并打开 `R2T2-Transcriber-v0.3.6-macos-arm64.dmg`，将 **R2T2 Transcriber.app** 拖到 **Applications**。发行包内置 Node.js、调度服务、采集工具、推理引擎及 VAD 模型。
 2. 已有本地模型可跳过此步。首次使用时，在终端下载约 2.48 GB 的 Q8_0 权重。下载完成后即可离线使用。
 
    ```sh
@@ -56,6 +57,8 @@ cmake -S third_party/audio.cpp -B third_party/audio.cpp/build/macos-metal-releas
   -DAUDIOCPP_DEPLOYMENT_BUILD=ON -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS=confucius4_r2t2
 cmake --build third_party/audio.cpp/build/macos-metal-release --parallel --target audiocpp_server
 ```
+
+制作带实时校对的安装包时，在构建用 Python 环境中安装 `pypinyin==0.55.0`，执行 `python3 scripts/prepare-proof.py models/proof`。此步骤联网获取锁定版本的 ONNX 和词表，校验 SHA-256 并生成读音表。校对资源位于安装包内，应用运行时不下载。未准备该目录时仍可打包基础转写版。
 
 将 Silero VAD 的 `silero_vad.onnx` 放到 `models/silero_vad.onnx`，用方式一的命令下载 ASR 权重，然后执行 `bash scripts/package-mac.sh`。安装镜像输出到 `app/src-tauri/target/release/bundle/dmg/`。打包时会根据二进制的构建目标设置最低 macOS 版本。
 

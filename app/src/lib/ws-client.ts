@@ -31,6 +31,9 @@ const device = z.object({
 }).strict();
 
 export const clientMessageSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("proof.check"), requestId: nonNegativeInteger, text: z.string().max(80), final: z.boolean(),
+  }).strict(),
   z.object({ type: z.literal("hello"), v: version }).strict(),
   z.object({ type: z.literal("recovery.list") }).strict(),
   z.object({ type: z.literal("recovery.start"), id: z.string().uuid() }).strict(),
@@ -68,6 +71,12 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("recovery.status"), phase: z.enum(["running", "done", "cancelled", "failed"]),
     id: z.string().uuid(), percent: z.number().int().min(0).max(100),
     path: z.string().optional(), message: z.string(),
+  }).strict(),
+  z.object({ type: z.literal("proof.status"), status: z.enum(["missing", "loading", "ready", "failed"]) }).strict(),
+  z.object({
+    type: z.literal("proof.result"), requestId: nonNegativeInteger,
+    edits: z.array(z.object({ offset: nonNegativeInteger, from: z.string().regex(/^[一-鿿]$/),
+      to: z.string().regex(/^[一-鿿]$/) }).strict()).max(80),
   }).strict(),
   z.object({ type: z.literal("warmup"), ready: z.boolean() }).strict(),
   z.object({ type: z.literal("state"), state: sessionState, vad: vadState }).strict(),

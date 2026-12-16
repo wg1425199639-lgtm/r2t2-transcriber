@@ -1,12 +1,28 @@
+import { sessionStore, useSessionStore } from "../store/session";
 import { Trash2 } from "lucide-react";
 import { useRef } from "react";
 import { Button } from "./ui/button";
 
 export function TranscriptActions({ disabled, onClear }: { disabled: boolean; onClear: () => void }) {
+  const { proofStatus, proofEnabled, segments } = useSessionStore();
+  const hasEdits = segments.some(s => s.edits?.some(e => !e.undone));
   const confirm = useRef<HTMLDialogElement>(null);
   return (
     <div className="flex shrink-0 items-center justify-between border-b border-divider px-5 py-1.5 text-xs text-muted-foreground">
-      <span>转写记录</span>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+        <span>转写记录</span>
+        {(proofStatus === "ready" || hasEdits) && (
+          <label className="flex cursor-pointer items-center gap-1.5 text-foreground"
+            title="离线检查新转写。关闭可查看、复制和导出原文，原声和日志始终保留。">
+            <input type="checkbox" className="accent-[var(--accent)]" checked={!!proofEnabled}
+              onChange={event => sessionStore.setProofEnabled(event.target.checked)} />
+            实时校对
+          </label>
+        )}
+        {proofStatus === "loading" && <span>校对加载中…</span>}
+        {(proofStatus === "failed" || proofStatus === "missing") && <span>校对不可用</span>}
+        {proofEnabled && hasEdits && <span>点下划线字还原</span>}
+      </div>
       <Button variant="ghost" size="sm" disabled={disabled} aria-haspopup="dialog"
         className="h-7 text-xs disabled:opacity-40 enabled:hover:text-[var(--danger)]"
         onClick={() => confirm.current?.showModal()}>

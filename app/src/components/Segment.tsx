@@ -7,6 +7,7 @@ interface SegmentProps {
   segment: TranscriptSegment;
   hotwords: readonly string[];
   isPlaying?: boolean;
+  onUndo?: (segment: TranscriptSegment, offset: number) => void;
   onTogglePlay?: (segment: TranscriptSegment) => void;
   onToggleBookmark?: (segmentId: number, startedAtMs: number) => void;
 }
@@ -18,7 +19,7 @@ export function formatTimestamp(tsMs: number): string {
     .join(":");
 }
 
-export const Segment = memo(function Segment({ segment, hotwords, isPlaying = false, onTogglePlay, onToggleBookmark }: SegmentProps) {
+export const Segment = memo(function Segment({ segment, hotwords, onUndo, isPlaying = false, onTogglePlay, onToggleBookmark }: SegmentProps) {
   const { active, bookmarked = false, segmentId, startedAtMs, text } = segment;
   const committed = useRef({ active: false, text: "", fadeFrom: 0, hotwords });
   const previous = committed.current;
@@ -87,6 +88,20 @@ export const Segment = memo(function Segment({ segment, hotwords, isPlaying = fa
           {parts.map((part) => {
             const start = offset;
             offset += part.text.length;
+            const edits = onUndo && segment.edits?.filter(e => !e.undone && e.offset >= start && e.offset < offset);
+            if (onUndo && edits?.length) {
+              let cursor = start;
+              return <Fragment key={start}>{edits.map(edit => {
+                const prefix = text.slice(cursor, edit.offset);
+                cursor = edit.offset + 1;
+                const hint = `原文「${edit.from}」，点击还原`;
+                return <Fragment key={edit.offset}>{prefix}<button
+                  type="button" title={hint} aria-label={`${edit.to}，${hint}`}
+                  className="inline cursor-pointer select-text text-[var(--accent)] underline decoration-dotted underline-offset-4"
+                  style={{ font: "inherit" }}
+                  onClick={() => onUndo(segment, edit.offset)}>{edit.to}</button></Fragment>;
+              })}{text.slice(cursor, offset)}</Fragment>;
+            }
             const steadyLength = Math.max(0, Math.min(fadeFrom - start, part.text.length));
             const appended = part.text.slice(steadyLength);
             const content = (
@@ -107,6 +122,7 @@ export const Segment = memo(function Segment({ segment, hotwords, isPlaying = fa
 }, (previous, next) =>
   previous.segment === next.segment
   && previous.isPlaying === next.isPlaying
+  && previous.onUndo === next.onUndo
   && previous.onTogglePlay === next.onTogglePlay
   && previous.onToggleBookmark === next.onToggleBookmark
   && (!next.segment.active || previous.hotwords === next.hotwords));

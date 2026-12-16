@@ -1,3 +1,4 @@
+import { ProofService } from "./proof-service.js";
 import { recentRecordings, recoverRecording, type RecoveryStatus } from "./recovery.js";
 import { execFile, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -711,6 +712,7 @@ class Recording {
 }
 
 class Scheduler {
+  private readonly proof = new ProofService(status => this.ws.broadcast({ type: "proof.status", status }));
   private readonly hotwords = new HotwordsStore();
   private readonly adapter: AsrAdapter;
   private readonly ws: SchedulerWsServer;
@@ -743,6 +745,7 @@ class Scheduler {
     console.error(`[scheduler] listening on port ${this.options.port}`);
     if (!this.options.exitOnEof) {
       this.warmUp();
+      this.proof.start();
     }
     if (this.options.file) {
       const task = this.startRecording({ kind: "file", path: this.options.file, fast: this.options.fast }, SHORT_FRAME_MS);
@@ -807,6 +810,7 @@ class Scheduler {
   private async close(): Promise<void> {
     try {
       this.shutdownSignal.abort();
+      this.proof.close();
       this.recovery?.controller.abort();
       await this.recovery?.task;
       await this.stopRecording();
@@ -827,6 +831,12 @@ class Scheduler {
   private async handle(ws: WebSocket, message: ClientMessage): Promise<void> {
     if (this.shutdownSignal.signal.aborted) return;
     switch (message.type) {
+      case "proof.check":
+        this.proof.submit({
+          text: message.text, final: message.final, words: this.hotwords.get().hotwords,
+          done: edits => this.ws.send(ws, { type: "proof.result", requestId: message.requestId, edits }),
+        });
+        break;
       case "hello":
         this.ws.send(ws, {
           type: "hello.ok",
@@ -838,6 +848,7 @@ class Scheduler {
           state: this.state.state,
         });
         this.ws.send(ws, this.state);
+        this.ws.send(ws, { type: "proof.status", status: this.proof.status });
         this.ws.send(ws, { type: "warmup", ready: this.warmedUp });
         this.ws.send(ws, this.hotwordsMessage());
         if (this.recoveryStatus) this.ws.send(ws, this.recoveryStatus);

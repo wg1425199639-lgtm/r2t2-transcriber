@@ -6,7 +6,17 @@ type Message<T extends ServerMessage["type"]> = Extract<ServerMessage, { type: T
 type StartSession = Extract<ClientMessage, { type: "session.start" }>;
 type Diagnostic = Pick<Message<"error">, "code" | "msg">;
 
+type Edit = Message<"proof.result">["edits"][number] & { undone?: boolean };
+
+export function displayedText(segment: TranscriptSegment): string {
+  if (!segment.edits?.length) return segment.text;
+  const chars = segment.text.split("");
+  for (const edit of segment.edits) if (!edit.undone) chars[edit.offset] = edit.to;
+  return chars.join("");
+}
+
 export interface TranscriptSegment {
+  edits?: Edit[];
   segmentId: number;
   startedAtMs: number;
   text: string;
@@ -17,6 +27,8 @@ export interface TranscriptSegment {
 }
 
 export interface SessionSnapshot {
+  proofStatus?: Message<"proof.status">["status"];
+  proofEnabled?: boolean;
   connectionStatus: ConnectionStatus;
   warmedUp?: boolean;
   recoveryFiles?: Message<"recovery.files">["files"];
@@ -63,12 +75,18 @@ export class SessionStore {
     lastError: null,
   };
   private lastTextAt = 0;
+  private proofTimer?: ReturnType<typeof setTimeout>;
+  private proofId = 0;
+  private readonly checks = new Map<number, { segmentId: number; startedAtMs: number; base: number; text: string }>();
+  private readonly overlay = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("view") === "overlay";
   private readonly listeners = new Set<() => void>();
   private readonly segmentProgress = new Map<number, SegmentProgress>();
   private readonly unsubscribeClient: Array<() => void>;
 
   constructor(private readonly client = new SchedulerWsClient(), private readonly clearKey?: string) {
     this.snapshot.connectionStatus = client.connectionStatus;
+    this.snapshot.proofEnabled = !this.overlay;
+    try { if (localStorage.getItem("r2t2.proof") === "off") this.snapshot.proofEnabled = false; } catch { /* Optional preference. */ }
     this.unsubscribeClient = [
       client.onStatusChange((connectionStatus) => this.update({ connectionStatus })),
       client.onMessage((message) => this.receive(message)),
@@ -84,7 +102,10 @@ export class SessionStore {
   };
 
   connect = (): void => this.client.connect();
-  close = (): void => this.client.close();
+  close = (): void => {
+    this.cancelChecks();
+    this.client.close();
+  };
 
   dispose(): void {
     this.close();
@@ -120,10 +141,79 @@ export class SessionStore {
 
   exportSegments = (): TranscriptSegment[] => {
     const { segments, recordingStart, includePrevious } = this.snapshot;
-    return includePrevious || recordingStart === 0 ? segments : segments.slice(recordingStart);
+    const selected = includePrevious || recordingStart === 0 ? segments : segments.slice(recordingStart);
+    if (!this.snapshot.proofEnabled) return selected;
+    return selected.map(segment => segment.edits?.length ? { ...segment, text: displayedText(segment) } : segment);
   };
 
+  setProofEnabled = (enabled: boolean): void => {
+    this.cancelChecks();
+    try { localStorage.setItem("r2t2.proof", enabled ? "on" : "off"); } catch { /* In-memory only. */ }
+    this.update({ proofEnabled: enabled });
+    const last = this.snapshot.segments.at(-1);
+    if (enabled && last?.active) this.scheduleCheck(last.segmentId, false);
+  };
+
+  undoEdit = (segment: TranscriptSegment, offset: number): void => {
+    const segments = this.snapshot.segments.map(item => item === segment ? {
+      ...item, edits: item.edits?.map(edit => edit.offset === offset ? { ...edit, undone: true } : edit),
+    } : item);
+    this.update({ segments });
+  };
+
+  private cancelChecks(): void {
+    clearTimeout(this.proofTimer);
+    this.proofTimer = undefined;
+    this.checks.clear();
+  }
+
+  private scheduleCheck(segmentId: number, final: boolean): void {
+    if (!this.snapshot.proofEnabled || this.snapshot.proofStatus !== "ready" ||
+        this.snapshot.sessionState === "idle" || this.overlay) return;
+    // Throttle instead of debouncing so uninterrupted speech still gets checked.
+    if (!final && this.proofTimer !== undefined) return;
+    const run = () => {
+      this.proofTimer = undefined;
+      const index = this.segmentProgress.get(segmentId)?.index;
+      const segment = index === undefined ? undefined : this.snapshot.segments[index];
+      if (!segment || segment.text.length < 5 || this.client.connectionStatus !== "connected") return;
+      const text = segment.text.slice(-80);
+      const requestId = ++this.proofId;
+      this.checks.delete(requestId - 4);
+      this.checks.set(requestId, { segmentId, startedAtMs: segment.startedAtMs, base: segment.text.length - text.length, text });
+      this.client.send({ type: "proof.check", text, final, requestId });
+    };
+    if (final) {
+      clearTimeout(this.proofTimer);
+      run();
+    } else this.proofTimer = setTimeout(run, 800);
+  }
+
+  private applyChecks(message: Message<"proof.result">): void {
+    const check = this.checks.get(message.requestId);
+    this.checks.delete(message.requestId);
+    if (!check || !message.edits.length || !this.snapshot.proofEnabled) return;
+    const index = this.segmentProgress.get(check.segmentId)?.index;
+    if (index === undefined) return;
+    const segments = this.snapshot.segments.slice();
+    const segment = segments[index];
+    if (!segment || segment.startedAtMs !== check.startedAtMs || !segment.text.startsWith(check.text, check.base)) return;
+    const edits = segment.edits?.slice() ?? [];
+    for (const edit of message.edits) {
+      const offset = check.base + edit.offset;
+      if (check.text[edit.offset] !== edit.from || edits.some(previous => previous.offset === offset)) continue;
+      if (this.snapshot.hotwords.some(word => {
+        const at = segment.text.indexOf(word, Math.max(0, offset - word.length + 1));
+        return at >= 0 && at <= offset;
+      })) continue;
+      edits.push({ ...edit, offset });
+    }
+    segments[index] = { ...segment, edits: edits.sort((a, b) => a.offset - b.offset) };
+    this.update({ segments });
+  }
+
   clearTranscript = (): void => {
+    this.cancelChecks();
     // Remember only a timestamp, never a copy of the transcript.
     if (this.clearKey && this.lastTextAt) {
       try { localStorage.setItem(this.clearKey, String(this.lastTextAt)); } catch { /* In-memory clear still works. */ }
@@ -172,6 +262,17 @@ export class SessionStore {
       case "recovery.status":
         this.update({ recovery: message });
         break;
+      case "proof.status":
+        this.update({ proofStatus: message.status });
+        if (message.status !== "ready") this.cancelChecks();
+        else {
+          const segment = this.snapshot.segments.at(-1);
+          if (segment?.active) this.scheduleCheck(segment.segmentId, false);
+        }
+        break;
+      case "proof.result":
+        this.applyChecks(message);
+        break;
       case "warmup":
         this.update({ warmedUp: message.ready });
         break;
@@ -207,6 +308,7 @@ export class SessionStore {
 
   private updateSessionState(sessionState: SessionSnapshot["sessionState"], patch: Partial<SessionSnapshot>): void {
     if (sessionState === "starting" && this.snapshot.sessionState !== "starting") {
+      this.cancelChecks();
       this.segmentProgress.clear();
       const history = this.snapshot.segments
         .filter((segment) => !segment.active || segment.text.trim().length > 0)
@@ -251,6 +353,7 @@ export class SessionStore {
         }
         this.update({ segments: segments.filter((_, position) => position !== index) });
       } else {
+        this.scheduleCheck(segmentId, true);
         const { reason, durMs } = message;
         this.update({ segments: segments.map((segment, position) =>
           position === index ? { ...current, active: false, reason, durMs } : segment) });
@@ -268,6 +371,7 @@ export class SessionStore {
     if (message.type === "transcript.delta") progress.lastSeq = message.seq;
     progress.index = index ?? segments.length;
     this.segmentProgress.set(segmentId, progress);
+    if (message.type === "transcript.delta") this.scheduleCheck(segmentId, false);
     this.update({ segments: index === undefined ? [...segments, next] : segments.map((segment, position) => position === index ? next : segment) });
   }
 }

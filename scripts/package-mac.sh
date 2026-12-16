@@ -47,6 +47,12 @@ install -m 755 "$capture_bin/capture-mac" "$resources/bin/capture-mac"
 install -m 755 "$server" "$resources/bin/audiocpp_server"
 install -m 755 "$node" "$resources/bin/node"
 cp "$vad" "$resources/models/silero_vad.onnx"
+proof_dir="${PROOF_DIR:-$root/models/proof}"
+if [[ -d "$proof_dir" ]]; then
+  mkdir -p "$resources/models/proof"
+  cp "$proof_dir"/{model.onnx,vocab.txt,pinyin.txt,NOTICE.txt,Apache-2.0.txt} "$resources/models/proof/"
+  "$node" scripts/test-proof.mjs "$resources/models/proof"
+fi
 cp LICENSE "$resources/licenses/R2T2-Transcriber.txt"
 cp scripts/notices/*.txt "$resources/licenses/"
 cp "$engine/LICENSE" "$resources/licenses/audio.cpp.txt"

@@ -44,7 +44,7 @@ function downloadTranscript(format: "md" | "txt", text: string, defaultName: str
 }
 
 export function App() {
-  const { hotwords, segments, sessionState } = useSessionStore();
+  const { hotwords, segments, sessionState, proofEnabled, recordingStart, includePrevious } = useSessionStore();
   const { playingKey, previewError, togglePlay, stopPreview } = useAudioPreview();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [fontIndex, setFontIndex] = useState(FONT_SIZES.indexOf(20));
@@ -59,7 +59,7 @@ export function App() {
   const [overlayNotice, setOverlayNotice] = useState("");
   const overlayPopup = useRef<Window | null>(null);
   const overlayBusy = useRef(false);
-  const hasTranscript = sessionStore.exportSegments().some((segment) => segment.text.trim());
+  const hasTranscript = segments.some((segment, i) => (includePrevious || i >= recordingStart) && segment.text.trim());
 
   useEffect(() => {
     sessionStore.connect();
@@ -138,8 +138,9 @@ export function App() {
       isPlaying={playingKey === segmentPreviewKey(segment)}
       onTogglePlay={handleTogglePlay}
       onToggleBookmark={sessionStore.toggleBookmark}
+      onUndo={proofEnabled ? sessionStore.undoEdit : undefined}
     />
-  ), [hotwords, playingKey, handleTogglePlay]);
+  ), [hotwords, playingKey, handleTogglePlay, proofEnabled]);
 
   const exportTranscript = useCallback(async (format: "md" | "txt") => {
     const text = formatExportContent(sessionStore.exportSegments(), format);
