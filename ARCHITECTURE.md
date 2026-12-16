@@ -44,9 +44,10 @@
         │  capture-mac: 重采样 → 16kHz Mono s16le
         ▼ stdout (裸 PCM, 无头)
  ┌──────────────── scheduler ────────────────┐
- │ capture-reader: 凑满 FRAME(=10240B/320ms) │
- │   ├─► level-meter ──► WS `level` (10Hz)   │
- │   ├─► Silero VAD (每帧 10×512 样本窗)      │
+ │ capture-reader: 桌面端按 5120B/160ms 组帧 │
+ │   └─► AudioSpool 先写 PCM，再发布可读位置
+ │       ├─► level-meter ──► WS `level` (10Hz)   │
+ │   ├─► Silero VAD (每帧 5 或 10 个 512 样本窗)      │
  │   └─► segmenter ──► R2T2Adapter ──► 引擎   │
  │ 结果 delta ──► transcript-log ──► WS `transcript.delta` ──► Tauri/React
  └───────────────────────────────────────────┘
@@ -92,10 +93,10 @@
 
 ### 2.3 FLUSH_AND_CLOSE（300ms 尾字静音 + 无缝切换）
 
-1. 停止向旧会话转发新帧；新到帧进入 `pending` 队列（不丢音频）。
+1. 停止向旧会话转发新帧；新帧继续写入 PCM 文件。
 2. 向旧会话发送 **9600 B 全零**（可按 FRAME 拆块，总量不得少于 9600 B）。
-3. 调 `adapter.finish()`（发送 END），等待 `final` 文本，超时 3s 仍未返回则记 `warn` 并 `abort()`。
-4. 若为 ROTATING：立即 `open()` 新会话（读取**最新** `hotwords-store`，实现热词下一分段热生效），先 flush `pending` 再续流。
+3. 调 `adapter.finish()`（发送 END），等待 `final` 文本，实时 30s、快速补转 120s 仍未返回则记 `warn` 并 `abort()`。
+4. 若为 ROTATING：立即 `open()` 新会话（读取**最新** `hotwords-store`，实现热词下一分段热生效），从独立的读取游标顺序追赶。
 5. 段落间文本在前端连续追加，`segmentId` 自增，UI 不感知切换。
 6. 时间戳：调度层在**收到某段首个 delta 的本机时间**记 `tsMs`（引擎无词级时间戳）。
 
@@ -104,7 +105,7 @@
 ### 3.1 采集 CLI 契约（Mac/Win 同一契约）
 
 ```
-capture-mac --source system|mic [--device-id <id>] [--dump-wav <path>] [--frame-ms 320]
+capture-mac --source system|mic [--device-id <id>] [--channel 0..256] [--dump-wav <path>] [--frame-ms 320]
 capture-mac --list-devices        # stdout 输出一行 JSON 后退出
 ```
 - **stdout**：仅裸 PCM（16k/mono/s16le/LE），无头无分隔，连续输出，写入粒度 = 整帧。严禁往 stdout 写任何日志。
@@ -126,7 +127,7 @@ capture-mac --list-devices        # stdout 输出一行 JSON 后退出
 |---|---|
 | `hello` | `v` |
 | `devices.list` | — |
-| `session.start` | `source:"system"|"mic"`, `deviceId?`, `frameMs?:160|320` |
+| `session.start` | `source:"system"|"mic"`, `deviceId?`, `channel?:0..256`, `fallback?:boolean`, `frameMs?:160|320` |
 | `session.stop` | — |
 | `hotwords.set` | `hotwords:string[]`, `background:string` |
 | `hotwords.get` | — |
@@ -138,7 +139,8 @@ capture-mac --list-devices        # stdout 输出一行 JSON 后退出
 |---|---|
 | `hello.ok` | `v`, `engine:{name,quant}`, `state` |
 | `state` | `state:"idle"|"starting"|"running"|"stopping"|"error"`, `vad:"idle"|"speaking"|"pausing"|"rotating"` |
-| `devices` | `devices[]` |
+| `warmup` | `ready:boolean` |
+| `devices` | `devices[]`，输入设备可含 `channels`、`builtIn` |
 | `level` | `rmsDb`, `peakDb`, `tsMs`（≈10Hz） |
 | `segment.start` | `segmentId`, `tsMs` |
 | `transcript.delta` | `segmentId`, `seq`, `text`, `tsMs`（append-only，前端禁止回改） |
@@ -171,7 +173,7 @@ export interface AsrAdapter {
 }
 ```
 **M0 实测回填区**（来自 `docs/r2t2-reference.md` §3 实测版）：
-- 启动命令/参数：`audiocpp_server --config <server.json> --no-ui`（`backend: "metal"`, `family: "confucius4_r2t2"`, `mode: "streaming"`, `session_options: {"confucius4_r2t2.chunk_size_ms": 160, "confucius4_r2t2.unfixed_chunk_num": 1, "confucius4_r2t2.unfixed_token_num": 1}`）
+- 启动命令/参数：`audiocpp_server --config <server.json> --no-ui`（`backend: "metal"`, `family: "confucius4_r2t2"`, `mode: "streaming"`, `session_options: {"confucius4_r2t2.chunk_size_ms": 320, "confucius4_r2t2.unfixed_chunk_num": 1, "confucius4_r2t2.unfixed_token_num": 1}`）
 - 传输协议与路由：HTTP/1.1 全双工流式 `POST /v1/audio/transcriptions/live?model=r2t2-stream&sample_rate=16000&channels=1&sample_format=s16le&language=Chinese&prompt=<url-encoded>`（非 WebSocket；请求体 `Transfer-Encoding: chunked` 裸 PCM，响应体 SSE）
 - 会话初始化（热词字段）：Query 参数 `language=Chinese` 与 `prompt=<URL 编码热词/背景词>`
 - END 控制帧格式：写入 ≥9600B 全零静音后发送 HTTP/1.1 终止块 `0\r\n\r\n`（`req.end()`）
@@ -181,7 +183,7 @@ export interface AsrAdapter {
 
 ## 4. 稳定性设计（1~3 小时）
 
-- `process-manager`：子进程异常退出 → 指数退避重启（1s/2s/4s，上限 5 次/分钟），重启期间音频进入有界环形缓冲（≤10s），超限丢弃并 `warn`。
+- `process-manager`：子进程异常退出 → 指数退避重启（1s/2s/4s，上限 5 次/分钟），转写积压超过 10 秒提示。最新帧保留在内存，其余按位置从 PCM 文件回读。若采集端中断则可能存在录音缺口。
 - 背压：WS 慢消费者仅丢 `level`，永不丢 `transcript.*`。
 - `transcript-log`：每个 delta 即时 `appendFile` 到 `data/sessions/<id>.jsonl`，崩溃后可恢复/导出。
 - 内存：固定帧复用 Buffer，禁止无界数组累积。
@@ -200,3 +202,9 @@ export interface AsrAdapter {
 | 打包 | `.app` + dmg, 签名公证 | `.msi/nsis` | `scripts/` 分平台 |
 
 移植时**只允许**新增 `capture/win/` 与 `config.ts` 的平台分支及 CI，不得改动 `vad/`、`asr/adapter.ts`、`protocol.ts`、前端。
+
+## 0.3.3 应用内补转
+
+实时采集和文件补转共用一个模型槽。调度器响应本地 WebSocket 的 `recovery.list`、`recovery.start` 和 `recovery.cancel`。界面只提交会话 UUID，调度器按固定目录定位 PCM，跳过符号链接和不完整采样。补转前暂停实时引擎，关闭后重新预热。忙碌时拒绝冲突请求，客户端重连时重发任务状态。
+
+`transcribe-file.ts` 在独立结果目录中逐段写稿。无提示时每段最多 26 秒，有热词或背景时最多 28.8 秒。两种模式均使用语音概率和能量定位停顿，最多预读下一段。成功写完并校验录音状态后才将草稿改为正式文件名，随后尝试归档待恢复标记。取消或失败时保留原音及现场稿，可能留下未完成的草稿。镜像中的独立命令保留逐帧回退方式。

@@ -5,7 +5,7 @@ const PROMPT_LIMIT = 250;
 const SAVE_DELAY_MS = 400;
 const SEGMENT_NOTICE_MS = 4000;
 const SEPARATOR = ", ";
-const WORD_DELIMITERS = /[,，、\r\n]+/;
+const WORD_DELIMITERS = /[,，、；;\t\r\n]+/;
 const EMPTY_HOTWORDS: string[] = [];
 
 function normalizePart(text: string) {
@@ -93,7 +93,7 @@ export function HotwordEditor({
       <input
         className={`${fieldClass} py-1.5 text-sm`}
         aria-label="添加热词"
-        placeholder="输入热词，按回车添加"
+        placeholder="输入热词，或粘贴名单和术语表"
         value={entry}
         onChange={(event) => setEntry(event.target.value)}
         onKeyDown={(event) => {
@@ -155,6 +155,9 @@ export function HotwordEditor({
         <span className={`mt-1 text-right text-[11px] font-mono tabular-nums ${budget.totalChars > PROMPT_LIMIT ? "text-[var(--warn)]" : "text-[var(--text-3)]"}`}>
           {budget.totalChars} / {PROMPT_LIMIT}
         </span>
+        {computePromptBudget(words, "").totalChars > PROMPT_LIMIT && (
+          <span className="text-[var(--warn)]">部分热词超出上限，请将重要人名放在前面</span>
+        )}
         {budget.backgroundTruncated && <span className="text-[var(--warn)]">背景词将被截断</span>}
         <div role="status">
           {appliesFromSegment !== null && (

@@ -18,6 +18,9 @@ export interface TranscriptSegment {
 
 export interface SessionSnapshot {
   connectionStatus: ConnectionStatus;
+  warmedUp?: boolean;
+  recoveryFiles?: Message<"recovery.files">["files"];
+  recovery?: Message<"recovery.status">;
   engine: Message<"hello.ok">["engine"] | null;
   sessionState: Message<"state">["state"];
   vadState: Message<"state">["vad"];
@@ -27,6 +30,8 @@ export interface SessionSnapshot {
   background: string;
   appliesFromSegment: number | null;
   segments: TranscriptSegment[];
+  recordingStart: number;
+  includePrevious: boolean;
   warnings: Diagnostic[];
   lastError: Diagnostic | null;
 }
@@ -52,6 +57,8 @@ export class SessionStore {
     background: "",
     appliesFromSegment: null,
     segments: [],
+    recordingStart: 0,
+    includePrevious: false,
     warnings: [],
     lastError: null,
   };
@@ -84,8 +91,15 @@ export class SessionStore {
     this.listeners.clear();
   }
 
-  startSession = (source: StartSession["source"], deviceId?: string, frameMs?: StartSession["frameMs"]): boolean =>
-    this.client.send({ type: "session.start", source, deviceId, frameMs });
+  startSession = (source: StartSession["source"], deviceId?: string, frameMs?: StartSession["frameMs"], channel?: number, fallback?: boolean): boolean =>
+    this.client.send({ type: "session.start", source, deviceId, frameMs, channel, fallback });
+
+  listRecordings = (): boolean => {
+    this.update({ recoveryFiles: undefined });
+    return this.client.send({ type: "recovery.list" });
+  };
+  recover = (id: string): boolean => this.client.send({ type: "recovery.start", id });
+  cancelRecovery = (): boolean => this.client.send({ type: "recovery.cancel" });
 
   stopSession = (): boolean => this.client.send({ type: "session.stop" });
 
@@ -101,9 +115,16 @@ export class SessionStore {
   toggleLatestBookmark = (): boolean =>
     this.toggleMatchingBookmark((segment) => segment.text.trim().length > 0);
 
+  setIncludePrevious = (includePrevious: boolean): void => this.update({ includePrevious });
+
+  exportSegments = (): TranscriptSegment[] => {
+    const { segments, recordingStart, includePrevious } = this.snapshot;
+    return includePrevious || recordingStart === 0 ? segments : segments.slice(recordingStart);
+  };
+
   clearTranscript = (): void => {
     for (const progress of this.segmentProgress.values()) progress.index = undefined;
-    this.update({ segments: [] });
+    this.update({ segments: [], recordingStart: 0, includePrevious: false });
   };
 
   private toggleMatchingBookmark(matches: (segment: TranscriptSegment) => boolean): boolean {
@@ -131,10 +152,23 @@ export class SessionStore {
   private receive(message: ServerMessage): void {
     switch (message.type) {
       case "hello.ok":
-        this.updateSessionState(message.state, { engine: message.engine });
+        this.updateSessionState(message.state, { engine: message.engine, recovery: undefined, recoveryFiles: undefined });
         break;
       case "state":
         this.updateSessionState(message.state, { vadState: message.vad });
+        break;
+      case "recovery.files":
+        this.update({
+          recoveryFiles: message.files,
+          warnings: message.files.length < 50 && !message.files.some(f => f.pending)
+            ? this.snapshot.warnings.filter(w => w.code !== "RECOVER") : this.snapshot.warnings,
+        });
+        break;
+      case "recovery.status":
+        this.update({ recovery: message });
+        break;
+      case "warmup":
+        this.update({ warmedUp: message.ready });
         break;
       case "devices":
         this.update({ devices: message.devices });
@@ -169,12 +203,16 @@ export class SessionStore {
   private updateSessionState(sessionState: SessionSnapshot["sessionState"], patch: Partial<SessionSnapshot>): void {
     if (sessionState === "starting" && this.snapshot.sessionState !== "starting") {
       this.segmentProgress.clear();
+      const history = this.snapshot.segments
+        .filter((segment) => !segment.active || segment.text.trim().length > 0)
+        .map((segment) => segment.active ? { ...segment, active: false } : segment);
       this.update({
         ...patch,
+        warnings: [], lastError: null,
         sessionState,
-        segments: this.snapshot.segments
-          .filter((segment) => !segment.active || segment.text.trim().length > 0)
-          .map((segment) => segment.active ? { ...segment, active: false } : segment),
+        segments: history,
+        recordingStart: history.length,
+        includePrevious: false,
         level: { ...this.snapshot.level, lastNonSilentTsMs: null },
       });
       return;

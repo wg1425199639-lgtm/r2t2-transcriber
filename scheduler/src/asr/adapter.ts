@@ -5,7 +5,7 @@ export interface AsrSessionOptions {
 }
 
 export interface AsrSession {
-  pushAudio(pcm: Buffer): void;
+  pushAudio(pcm: Buffer): void | Promise<void>;
   finish(): Promise<void>;
   abort(): void;
   onDelta(cb: (text: string) => void): void;

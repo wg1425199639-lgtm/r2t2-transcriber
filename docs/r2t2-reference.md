@@ -145,3 +145,7 @@
    * 每次 VAD 自动分段重建 R2T2 流会话时，调度层必须把用户当前配置的"会前热词与背景词"重新注入新会话；用户在会议中途修改热词后，需在下一个分段自动热生效（或手动触发安全重连生效）。
 4. **严格分离实时音频采集与重采样：**
    * macOS 系统内录（`ScreenCaptureKit`）默认输出常为 `48kHz Float32 Stereo`，严禁直接推给 R2T2。采集插件必须在推送前完成 **48kHz Float32 Stereo -> 16kHz Int16 Mono** 的无损重采样，并保留 `--dump-wav` 调试开关用于人工听音验收。
+
+### 0.3.2 会后批处理补充
+
+仅在退出实时转写后启用。已在 audio.cpp 86d9355 的 Metal 构建实测。沿用本地引擎，单模型配置采用 offline 模式并省略流式参数。使用 POST /v1/audio/transcriptions，multipart 表单包含 model、language、可选 prompt 及 WAV 格式的 file。响应读取 JSON 的 text 字段。模型名称每次启动独立生成，最多一条请求在途。分段最多 28.8 秒，尾部另补 300 毫秒静音。时间来自 PCM 采样偏移。现场的流式协议不变。

@@ -172,7 +172,8 @@ def read_jsonl(path):
 
 events = read_jsonl(events_path)
 require(sum(event["type"] == "hello.ok" for event in events) == 1, "应收到一次 hello.ok")
-errors = [event for event in events if event["type"] == "error"]
+errors = [event for event in events if event["type"] == "error" or
+          (event["type"] == "warn" and event["code"] in {"ASR_SESSION_ERROR", "AUDIO_ONLY", "AUDIO_CACHE", "AUDIO_INDEX"})]
 require(not errors, f"收到 {len(errors)} 条 error：{errors}")
 states = [event["state"] for event in events if event["type"] == "state"]
 require(states and states[-1] == "idle", "录音未回到 idle")

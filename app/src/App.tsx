@@ -58,7 +58,7 @@ export function App() {
   const [overlayNotice, setOverlayNotice] = useState("");
   const overlayPopup = useRef<Window | null>(null);
   const overlayBusy = useRef(false);
-  const hasTranscript = segments.some((segment) => segment.text.trim());
+  const hasTranscript = sessionStore.exportSegments().some((segment) => segment.text.trim());
 
   useEffect(() => {
     sessionStore.connect();
@@ -118,7 +118,12 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (sessionState === "starting") stopPreview();
+    if (sessionState === "starting") {
+      stopPreview();
+      setLastExportPath(undefined);
+      setExportNotice("");
+      setCopied(false);
+    }
   }, [sessionState, stopPreview]);
 
   const handleTogglePlay = useCallback((segment: TranscriptSegment) => {
@@ -136,7 +141,7 @@ export function App() {
   ), [hotwords, playingKey, handleTogglePlay]);
 
   const exportTranscript = useCallback(async (format: "md" | "txt") => {
-    const text = formatExportContent(sessionStore.getSnapshot().segments, format);
+    const text = formatExportContent(sessionStore.exportSegments(), format);
     if (!text || exporting) return;
     const defaultName = `转写.${format}`;
     setExportNotice("");
@@ -174,7 +179,7 @@ export function App() {
   useEffect(() => () => window.clearTimeout(copyTimer.current), []);
 
   const copyAll = useCallback(async () => {
-    const text = formatExportContent(sessionStore.getSnapshot().segments, "txt");
+    const text = formatExportContent(sessionStore.exportSegments(), "txt");
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);

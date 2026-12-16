@@ -32,7 +32,7 @@ describe("HotwordEditor", () => {
     const onSave = vi.fn();
     render(<HotwordEditor hotwords={["甲"]} onSave={onSave} />);
     fireEvent.paste(screen.getByRole("textbox", { name: "添加热词" }), {
-      clipboardData: { getData: () => "甲,乙，丙、丁\r\n 戊 ，乙" },
+      clipboardData: { getData: () => "甲,乙，丙、丁\r\n 戊 ；乙\t甲;丙" },
     });
 
     expect(screen.getAllByRole("listitem")).toHaveLength(5);

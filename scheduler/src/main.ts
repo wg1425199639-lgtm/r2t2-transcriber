@@ -1,6 +1,7 @@
+import { recentRecordings, recoverRecording, type RecoveryStatus } from "./recovery.js";
 import { execFile, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, open, rename, writeFile, type FileHandle } from "node:fs/promises";
+import { mkdir, open, readdir, statfs, rename, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
@@ -9,9 +10,10 @@ import type { WebSocket } from "ws";
 import type { AsrAdapter, AsrSession } from "./asr/adapter.js";
 import { MockAsrAdapter } from "./asr/mock-adapter.js";
 import { R2T2Adapter } from "./asr/r2t2-adapter.js";
+import { AudioSpool } from "./audio-spool.js";
 import { CaptureReader } from "./capture-reader.js";
 import {
-  ASR_CHUNK_MS, ASR_MODEL_PATH, BYTES_PER_SAMPLE, CAPTURE_PATH, CHANNELS, DATA_DIR, FRAME_BYTES, FRAME_MS,
+  ASR_CHUNK_MS, ASR_FINISH_TIMEOUT_MS, ASR_MODEL_PATH, BYTES_PER_SAMPLE, CAPTURE_PATH, CHANNELS, DATA_DIR, FRAME_BYTES, FRAME_MS,
   SAMPLE_RATE, SHORT_FRAME_BYTES, SHORT_FRAME_MS, WS_PORT,
 } from "./config.js";
 import { exportSession } from "./export.js";
@@ -25,8 +27,7 @@ import { SileroVad } from "./vad/silero.js";
 import { SchedulerWsServer } from "./ws-server.js";
 
 const LEVEL_INTERVAL_MS = 100;
-const MAX_PENDING_MS = 10_000;
-const ASR_FINISH_TIMEOUT_MS = 3_000;
+const LAG_WARNING_MS = 10_000;
 const CAPTURE_RESTART_WAIT_MS = 5_000;
 const CAPTURE_RESTART_POLL_MS = 50;
 const DEVICE_LIST_TIMEOUT_MS = 5_000;
@@ -39,7 +40,8 @@ type StateMessage = Extract<ServerMessage, { type: "state" }>;
 type CaptureOptions = Extract<ClientMessage, { type: "session.start" }>;
 type FinishAction = Extract<SegmenterAction, { type: "FINISH" }>;
 type Source = { kind: "file"; path: string; fast: boolean } | {
-  kind: "capture"; source: CaptureOptions["source"]; deviceId?: string;
+  kind: "capture"; source: CaptureOptions["source"]; deviceId?: string; channel?: number;
+  backup?: string;
 };
 type FrameMs = typeof FRAME_MS | typeof SHORT_FRAME_MS;
 
@@ -191,21 +193,24 @@ class Recording {
   readonly sessionId = randomUUID();
   readonly log = new TranscriptLog(this.sessionId);
   private readonly sessionsDir = join(DATA_DIR, "sessions");
-  private readonly audioIndex = { sessionId: this.sessionId, audioStartedAtMs: 0, segments: [] as AudioSegment[] };
+  private readonly marker = join(this.sessionsDir, this.sessionId + ".pending");
+  private incomplete = false;
+  private readonly audioIndex = { sessionId: this.sessionId, audioStartedAtMs: 0, fallbackAtMs: undefined as number | undefined, segments: [] as AudioSegment[] };
   private pcm?: FileHandle;
-  private pcmBytesWritten = 0;
-  private pcmFailed = false;
+  private spool?: AudioSpool;
+  private offline = false;
+  private audioOnly = false;
   private audioIndexDirty = false;
   private audioIndexWrite?: Promise<void>;
-  private readonly pending: Buffer[] = [];
   private readonly frameBytes: number;
-  private readonly pendingCapacity: number;
+  private readonly lagFrames: number;
   private vad?: SileroVad;
   private capture?: ManagedProcess;
   private draining?: Promise<void>;
   private active?: ActiveSegment;
   private failure?: Error;
   private overflow = false;
+  private logFailed = false;
   private lastLevelAt = -Infinity;
   private openedSegmentId = 0;
   private vadState: VadState = "idle";
@@ -219,7 +224,7 @@ class Recording {
     private readonly frameMs: FrameMs,
   ) {
     this.frameBytes = frameMs === FRAME_MS ? FRAME_BYTES : SHORT_FRAME_BYTES;
-    this.pendingCapacity = Math.floor(MAX_PENDING_MS / frameMs);
+    this.lagFrames = Math.floor(LAG_WARNING_MS / frameMs);
   }
 
   get nextSegmentId(): number {
@@ -234,8 +239,18 @@ class Recording {
   async run(source: Source): Promise<void> {
     const { signal } = this.controller;
     try {
-      this.vad = await SileroVad.create();
-      if (!signal.aborted) await this.startEngine();
+      try {
+        this.vad = await SileroVad.create();
+      } catch (error) {
+        if (source.kind === "file") throw error;
+        this.audioOnly = true;
+        this.warn("AUDIO_ONLY", "语音检测不可用，仅录音。" + errorText(error));
+      }
+      this.offline = source.kind === "file" && source.fast;
+      if (source.kind === "file") await this.startEngine();
+      else void this.startEngine().catch((error: unknown) => {
+        if (!signal.aborted) this.warn("ENGINE", "引擎启动失败，继续保存录音。" + errorText(error));
+      });
       if (!signal.aborted) {
         await this.openAudioCache();
         signal.throwIfAborted();
@@ -256,6 +271,7 @@ class Recording {
         this.active.session.abort();
         this.active = undefined;
       }
+      await this.pcm?.datasync().catch((error: unknown) => this.fail(error));
       const cleanup = await Promise.allSettled([
         this.flushAudioIndex(),
         this.pcm?.close(),
@@ -267,31 +283,20 @@ class Recording {
       }
     }
     if (this.failure) throw this.failure;
+    if (this.pcm && !this.audioOnly && !this.incomplete) {
+      await unlink(this.marker).catch((error: unknown) => this.warn("MARKER", errorText(error)));
+    }
   }
 
   private async openAudioCache(): Promise<void> {
-    try {
-      await mkdir(this.sessionsDir, { recursive: true });
-      this.pcm = await open(join(this.sessionsDir, `${this.sessionId}.pcm`), "a");
-    } catch (error) {
-      this.warn("AUDIO_CACHE", errorText(error));
+    await mkdir(this.sessionsDir, { recursive: true });
+    const disk = await statfs(this.sessionsDir);
+    if (disk.bavail * disk.bsize < SAMPLE_RATE * SAMPLE_BYTES * 4 * 3600) {
+      this.warn("LOW_SPACE", "剩余空间不足以保存 4 小时原声，请及时清理磁盘。");
     }
-  }
-
-  private async cacheFrame(frame: Buffer): Promise<void> {
-    if (!this.pcm || this.pcmFailed) return;
-    try {
-      let offset = 0;
-      while (offset < frame.length) {
-        const { bytesWritten } = await this.pcm.write(frame, offset, frame.length - offset);
-        if (bytesWritten === 0) throw new Error("PCM append made no progress");
-        offset += bytesWritten;
-        this.pcmBytesWritten += bytesWritten;
-      }
-    } catch (error) {
-      this.pcmFailed = true;
-      this.warn("AUDIO_CACHE", errorText(error));
-    }
+    this.pcm = await open(join(this.sessionsDir, this.sessionId + ".pcm"), "wx+", 0o600);
+    await writeFile(this.marker, this.sessionId, {mode: 0o600});
+    this.spool = new AudioSpool(this.pcm, this.frameBytes);
   }
 
   private flushAudioIndex(): Promise<void> | undefined {
@@ -336,7 +341,10 @@ class Recording {
     const { signal } = this.controller;
     const file = await open(source.path, "r");
     try {
-      const { start, size } = await wavData(file, signal);
+      const { start, size } = source.path.endsWith(".pcm")
+        ? { start: 0, size: (await file.stat()).size }
+        : await wavData(file, signal);
+      if (size % SAMPLE_BYTES) throw new Error("Incomplete PCM sample");
       if (size === 0) return;
       const stream = file.createReadStream({
         start, end: start + size - 1, autoClose: false, highWaterMark: this.frameBytes, signal,
@@ -350,7 +358,7 @@ class Recording {
           nextFrameAt += this.frameMs;
         }
         signal.throwIfAborted();
-        this.enqueue(frame);
+        await this.enqueue(frame);
         if (source.fast) await this.draining;
       };
       for await (const chunk of stream as AsyncIterable<unknown>) {
@@ -371,11 +379,12 @@ class Recording {
     const { signal } = this.controller;
     const args = ["--source", source.source, "--frame-ms", String(this.frameMs)];
     if (source.deviceId !== undefined) args.push("--device-id", source.deviceId);
+    if (source.channel) args.push("--channel", String(source.channel));
     let child: ChildProcess | undefined;
     const capture = new ManagedProcess(CAPTURE_PATH, args, { stdio: ["ignore", "pipe", "pipe"] }, {
       onWarn: (msg) => {
         if (!signal.aborted && child?.exitCode !== 2 && child?.exitCode !== 3) {
-          this.warn("CAPTURE_RESTARTING", msg);
+          this.warn("CAPTURE_RESTARTING", "采集中断，正在重新连接设备。");
         }
       },
       onFatal: (msg) => this.fail(new Error(msg)),
@@ -399,16 +408,40 @@ class Recording {
       logs.on("error", (error) => {
         if (!signal.aborted) this.warn("CAPTURE_STREAM", errorText(error));
       });
+      let lastFrame = performance.now();
+      let ready = false;
+      logs.on("line", line => { if (line.includes('"READY"')) ready = true; });
+      const watchdog = source.source === "mic" ? setInterval(() => {
+        if (!ready || signal.aborted || current.exitCode !== null) return;
+        if (performance.now() - lastFrame > (this.started ? 2000 : 8000)) {
+          this.warn("NO_FRAMES", "输入设备停止传输音频，正在恢复采集。");
+          current.kill("SIGKILL");
+        }
+      }, 500) : undefined;
       try {
         const reader = new CaptureReader(this.frameBytes);
-        for await (const frame of reader.read(stdout)) this.enqueue(frame);
-      } catch (error) {
-        if (!signal.aborted) this.warn("CAPTURE_STREAM", errorText(error));
+        for await (const frame of reader.read(stdout)) {
+          ready = true;
+          lastFrame = performance.now();
+          await this.enqueue(frame);
+        }
+      } finally {
+        clearInterval(watchdog);
+        logs.close();
       }
-      const result = await exit.finally(() => logs.close());
+      const result = await exit;
       if (signal.aborted) return;
       if (result.error) throw result.error;
       if (result.code === 3) throw new Error("PERM_DENIED: audio capture permission denied");
+      if (this.started && source.backup && result.code !== 2) {
+        await capture.stop();
+        if (signal.aborted) return;
+        this.audioIndex.fallbackAtMs = Date.now();
+        this.audioIndexDirty = true;
+        void this.flushAudioIndex();
+        this.warn("BACKUP_MIC", "外部输入中断，切换至内置麦克风。请检查电平，恢复外接设备后停止并重新开始。");
+        return this.readCapture({ kind: "capture", source: "mic", deviceId: source.backup });
+      }
       if (result.code === 0 || result.code === 2) {
         throw new Error(`Audio capture exited with code ${result.code}`);
       }
@@ -437,46 +470,56 @@ class Recording {
     }
   }
 
-  private enqueue(frame: Buffer): void {
+  private async enqueue(frame: Buffer): Promise<void> {
     if (this.failure) return;
-    if (this.pending.length >= this.pendingCapacity) {
-      if (!this.overflow) this.warn("PENDING_OVERFLOW", "PCM queue reached its limit; incoming frames were dropped");
-      this.overflow = true;
-      return;
+    const spool = this.spool;
+    if (!spool) throw new Error("录音文件未打开");
+    if (!this.started) this.audioIndex.audioStartedAtMs = Date.now();
+    try {
+      await spool.append(frame);
+    } catch (error) {
+      this.fail(new Error("原声写入失败，已停止采集，请检查磁盘。" + errorText(error)));
+      throw error;
     }
-    this.overflow = false;
-    this.pending.push(frame);
-    this.draining ??= this.drain();
+    if (!this.started) {
+      this.audioIndexDirty = true;
+      void this.flushAudioIndex();
+      this.started = true;
+      this.updateState("running", this.vadState);
+    }
+    const now = performance.now();
+    if (now - this.lastLevelAt >= LEVEL_INTERVAL_MS) {
+      this.lastLevelAt = now;
+      this.emit({ type: "level", ...measureLevel(frame), tsMs: Date.now() });
+    }
+    if (this.audioOnly) return;
+    if (!this.overflow && spool.backlog > this.lagFrames) {
+      this.overflow = true;
+      this.warn("ASR_LAG", "字幕延迟超过 10 秒，原声仍在保存，转写将按顺序追赶。");
+    }
+    this.draining ??= this.drain(spool);
   }
 
-  private async drain(): Promise<void> {
+  private async drain(spool: AudioSpool): Promise<void> {
     try {
       const vad = this.vad;
       if (!vad) throw new Error("VAD is unavailable");
-      for (let frame = this.pending.shift(); frame && !this.failure; frame = this.pending.shift()) {
-        if (!this.started) {
-          this.audioIndex.audioStartedAtMs = Date.now();
-          this.audioIndexDirty = true;
-        }
-        await this.cacheFrame(frame);
-        if (!this.started) {
-          await this.flushAudioIndex();
-          this.started = true;
-          this.updateState("running", this.vadState);
-        }
-        const now = performance.now();
-        if (now - this.lastLevelAt >= LEVEL_INTERVAL_MS) {
-          this.lastLevelAt = now;
-          this.emit({ type: "level", ...measureLevel(frame), tsMs: Date.now() });
-        }
+      while (spool.backlog && !this.failure) {
+        const frame = await spool.next();
         const probabilities = await vad.processFrame(frame);
         if (this.active?.failed) this.resetFailedSegment();
         await this.execute(this.segmenter.processFrame(frame, probabilities), frame);
         this.setVad(this.segmenter.vadState);
-        await this.log.flush();
+        if (!this.logFailed) await this.log.flush().catch((error: unknown) => this.logFailure(error));
+      }
+      if (this.overflow) {
+        this.overflow = false;
+        this.warn("ASR_CAUGHT_UP", "转写队列已追平。");
       }
     } catch (error) {
-      this.fail(error);
+      this.audioOnly = true;
+      if (this.offline) this.fail(error);
+      else this.warn("AUDIO_ONLY", "转写中断，继续保存录音。" + errorText(error));
     } finally {
       this.draining = undefined;
     }
@@ -502,7 +545,7 @@ class Recording {
         if (action.type === "FINISH") {
           await this.finishSegment(segment, action);
         } else if (!segment.failed) {
-          this.pushSegmentAudio(segment, action.pcm, action.type === "TAIL_SILENCE");
+          await this.pushSegmentAudio(segment, action.pcm, action.type === "TAIL_SILENCE");
         }
       }
       if (this.active?.failed) {
@@ -516,7 +559,7 @@ class Recording {
     action: Extract<SegmenterAction, { type: "OPEN" }>, frameSuffixBytes: number,
   ): Promise<boolean> {
     const prerollBytes = action.preroll.reduce((sum, buffer) => sum + buffer.length, 0);
-    const startByte = Math.max(0, this.pcmBytesWritten - prerollBytes - frameSuffixBytes);
+    const startByte = Math.max(0, (this.spool?.readBytes ?? 0) - prerollBytes - frameSuffixBytes);
     const offsetSec = startByte / (SAMPLE_RATE * SAMPLE_BYTES);
     if (this.active) throw new Error("An ASR segment is already open");
     this.openedSegmentId = action.segmentId;
@@ -541,14 +584,14 @@ class Recording {
     session.onError((error) => this.abortSegment(segment, error));
     for (const frame of action.preroll) {
       if (segment.failed) break;
-      this.pushSegmentAudio(segment, frame);
+      await this.pushSegmentAudio(segment, frame);
     }
     return true;
   }
 
-  private pushSegmentAudio(segment: ActiveSegment, pcm: Buffer, tailSilence = false): void {
+  private async pushSegmentAudio(segment: ActiveSegment, pcm: Buffer, tailSilence = false): Promise<void> {
     try {
-      segment.session.pushAudio(pcm);
+      await segment.session.pushAudio(pcm);
       if (!tailSilence) segment.audioBytes += pcm.length;
     } catch (error) {
       this.abortSegment(segment, error);
@@ -578,7 +621,7 @@ class Recording {
       await Promise.race([
         segment.session.finish(),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("Timed out waiting for final transcription")), ASR_FINISH_TIMEOUT_MS);
+          timer = setTimeout(() => reject(new Error("Timed out waiting for final transcription")), this.offline ? ASR_FINISH_TIMEOUT_MS : 30_000);
         }),
       ]);
     } catch (error) {
@@ -602,7 +645,7 @@ class Recording {
 
   private ensureSegmentStart(segment: ActiveSegment, tsMs: number): void {
     if (segment.nextSeq !== 1) return;
-    if (this.pcm && !this.pcmFailed) {
+    if (this.pcm) {
       segment.audioIndex = { segmentId: segment.id, startedAtMs: tsMs, offsetSec: segment.offsetSec };
       this.audioIndex.segments.push(segment.audioIndex);
       this.audioIndexDirty = true;
@@ -612,8 +655,15 @@ class Recording {
   }
 
   private record(record: TranscriptLogRecord): void {
-    void this.log.append(record).catch((error: unknown) => this.fail(error));
+    if (!this.logFailed) void this.log.append(record).catch((error: unknown) => this.logFailure(error));
     this.emit(record);
+  }
+
+  private logFailure(error: unknown): void {
+    if (this.logFailed) return;
+    this.logFailed = true;
+    this.incomplete = true;
+    this.warn("LOG_ERROR", "文字记录写入失败，请检查磁盘并保留原声。" + errorText(error));
   }
 
   private setVad(vad: VadState): void {
@@ -623,13 +673,17 @@ class Recording {
   }
 
   private warn(code: string, msg: string): void {
+    if (code === "ASR_SESSION_ERROR") {
+      this.incomplete = true;
+      if (this.offline) this.fail(new Error(msg));
+      else msg = "部分转写未完成，原声已保留，请会后补转。" + msg;
+    }
     console.error(`[warn] ${code} ${msg}`);
     this.emit({ type: "warn", code, msg });
   }
 
   private fail(error: unknown): void {
     this.failure ??= error instanceof Error ? error : new Error(String(error));
-    this.pending.length = 0;
     this.stop();
   }
 }
@@ -640,11 +694,16 @@ class Scheduler {
   private readonly ws: SchedulerWsServer;
   private readonly shutdownSignal = new AbortController();
   private readonly restoredClients = new WeakSet<WebSocket>();
+  private recovery?: { controller: AbortController; task: Promise<void> };
+  private recoveryStatus?: RecoveryStatus;
   private recording?: Recording;
   private recordingTask?: Promise<void>;
+  private builtIn?: string;
   private devicesTask?: Promise<Extract<ServerMessage, { type: "devices" }>>;
   private shutdownTask?: Promise<void>;
   private hasTranscript = false;
+  private warmedUp = false;
+  private warmupFailure?: string;
   private state: StateMessage = { type: "state", state: "idle", vad: "idle" };
 
   constructor(private readonly options: CliOptions) {
@@ -661,18 +720,61 @@ class Scheduler {
     if (this.shutdownSignal.signal.aborted) return;
     console.error(`[scheduler] listening on port ${this.options.port}`);
     if (!this.options.exitOnEof) {
-      void startAdapter(this.adapter).catch((error: unknown) => {
-        if (!this.shutdownSignal.signal.aborted) {
-          console.error(`[scheduler] engine warmup failed: ${errorText(error)}`);
-        }
-      });
+      this.warmUp();
     }
     if (this.options.file) {
-      const task = this.startRecording({ kind: "file", path: this.options.file, fast: this.options.fast }, ASR_CHUNK_MS);
+      const task = this.startRecording({ kind: "file", path: this.options.file, fast: this.options.fast }, SHORT_FRAME_MS);
       if (this.options.exitOnEof) {
         await task;
         await this.shutdown();
       }
+    }
+  }
+
+  private warmUp(): void {
+    this.warmupFailure = undefined;
+    void startAdapter(this.adapter).then(() => {
+      this.warmedUp = true;
+      this.ws.broadcast({ type: "warmup", ready: true });
+    }).catch((error: unknown) => {
+      if (!this.shutdownSignal.signal.aborted) {
+        this.warmupFailure = "引擎预热失败，请检查模型。" + errorText(error);
+        this.ws.broadcast({ type: "warn", code: "ENGINE", msg: this.warmupFailure });
+        console.error(`[scheduler] engine warmup failed: ${errorText(error)}`);
+      }
+    });
+  }
+
+  private publishRecovery(status: RecoveryStatus): void {
+    this.recoveryStatus = status;
+    this.ws.broadcast(status);
+  }
+
+  private async recover(id: string, signal: AbortSignal): Promise<void> {
+    const context = this.hotwords.toPromptContext();
+    const running = (percent: number) => this.publishRecovery({
+      type: "recovery.status", phase: "running", id, percent,
+      message: percent ? "正在补转" : "正在切换到补转模式",
+    });
+    this.warmedUp = false;
+    this.ws.broadcast({ type: "warmup", ready: false });
+    running(0);
+    let outcome: RecoveryStatus;
+    try {
+      await this.adapter.stop();
+      signal.throwIfAborted();
+      const path = await recoverRecording(id, context, startAdapter, signal, running);
+      outcome = { type: "recovery.status", phase: "done", id, percent: 100, path,
+        message: "补转完成，已保留现场稿和原音" };
+    } catch (error) {
+      if (!signal.aborted) console.error("[recovery]", error);
+      outcome = { type: "recovery.status", phase: signal.aborted ? "cancelled" : "failed", id, percent: 0,
+        message: signal.aborted ? "已取消，原音已保留" : "补转失败。请确认录音完整且有人声，或退出后使用镜像中的补转工具。" };
+    }
+    this.recovery = undefined;
+    if (!this.shutdownSignal.signal.aborted) {
+      this.warmUp();
+      this.publishRecovery(outcome);
     }
   }
 
@@ -683,6 +785,8 @@ class Scheduler {
   private async close(): Promise<void> {
     try {
       this.shutdownSignal.abort();
+      this.recovery?.controller.abort();
+      await this.recovery?.task;
       await this.stopRecording();
       await this.devicesTask?.catch(() => {});
       await this.ws.close();
@@ -712,19 +816,54 @@ class Scheduler {
           state: this.state.state,
         });
         this.ws.send(ws, this.state);
+        this.ws.send(ws, { type: "warmup", ready: this.warmedUp });
         this.ws.send(ws, this.hotwordsMessage());
+        if (this.recoveryStatus) this.ws.send(ws, this.recoveryStatus);
         await this.restoreTranscript(ws);
+        if (this.warmupFailure) this.ws.send(ws, { type: "warn", code: "ENGINE", msg: this.warmupFailure });
+        if (!this.recording) {
+          const dir = join(DATA_DIR, "sessions");
+          await mkdir(dir, { recursive: true });
+          const disk = await statfs(dir);
+          if (disk.bavail * disk.bsize < SAMPLE_RATE * SAMPLE_BYTES * 4 * 3600) {
+            this.ws.send(ws, { type: "warn", code: "LOW_SPACE", msg: "磁盘空间不足 4 小时录音，请清理磁盘。" });
+          }
+          const pending = (await readdir(dir)).filter(name => name.endsWith(".pending"));
+          if (pending.length) this.ws.send(ws, { type: "warn", code: "RECOVER",
+            msg: "有录音可能未完整转写，请在侧栏用「会后补转」恢复。" });
+        }
         break;
       case "devices.list":
         this.ws.send(ws, await this.listDevices());
         break;
+      case "recovery.list":
+        this.ws.send(ws, await recentRecordings());
+        break;
+      case "recovery.start": {
+        if (this.options.engine !== "r2t2" || this.recording || this.recovery || !this.warmedUp) {
+          this.ws.send(ws, { type: "error", code: "RECOVERY_BUSY", msg: "请等待录音、补转或引擎预热结束。" });
+          break;
+        }
+        const controller = new AbortController();
+        this.recovery = { controller, task: this.recover(message.id, controller.signal) };
+        break;
+      }
+      case "recovery.cancel":
+        this.recovery?.controller.abort();
+        break;
       case "session.start":
+        if (this.recovery) {
+          this.ws.send(ws, { type: "error", code: "RECOVERY_BUSY", msg: "请先取消补转，再开始录音。" });
+          break;
+        }
         if (this.recording) {
           this.ws.send(ws, { type: "error", code: "SESSION_ACTIVE", msg: "A recording is already active" });
           break;
         }
         void this.startRecording({
-          kind: "capture", source: message.source, deviceId: message.deviceId,
+          kind: "capture", source: message.source, deviceId: message.deviceId, channel: message.channel,
+          backup: message.source === "mic" && message.fallback && message.deviceId && message.deviceId !== this.builtIn
+            ? this.builtIn : undefined,
         }, message.frameMs ?? ASR_CHUNK_MS);
         break;
       case "session.stop":
@@ -787,6 +926,7 @@ class Scheduler {
     }
     const parsed = serverMessageSchema.safeParse({ type: "devices", devices: value.devices });
     if (!parsed.success || parsed.data.type !== "devices") throw new Error("Invalid capture device list");
+    this.builtIn = parsed.data.devices.find((device) => device.builtIn && device.kind === "input")?.id;
     return parsed.data;
   }
 

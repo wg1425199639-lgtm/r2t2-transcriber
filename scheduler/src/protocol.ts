@@ -20,15 +20,22 @@ const device = z.object({
   id: z.string(),
   name: z.string(),
   kind: z.enum(["input", "system"]),
+  builtIn: z.boolean().optional(),
+  channels: z.number().int().nonnegative().optional(),
 }).strict();
 
 export const clientMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("hello"), v: version }).strict(),
+  z.object({ type: z.literal("recovery.list") }).strict(),
+  z.object({ type: z.literal("recovery.start"), id: z.string().uuid() }).strict(),
+  z.object({ type: z.literal("recovery.cancel") }).strict(),
   z.object({ type: z.literal("devices.list") }).strict(),
   z.object({
     type: z.literal("session.start"),
     source: z.enum(["system", "mic"]),
     deviceId: z.string().optional(),
+    channel: z.number().int().min(0).max(256).optional(),
+    fallback: z.boolean().optional(),
     frameMs: z.union([z.literal(SHORT_FRAME_MS), z.literal(FRAME_MS)]).optional(),
   }).strict(),
   z.object({ type: z.literal("session.stop") }).strict(),
@@ -48,6 +55,15 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
     engine: z.object({ name: z.string(), quant: z.enum(["F16", "Q8_0"]) }).strict(),
     state: sessionState,
   }).strict(),
+  z.object({ type: z.literal("recovery.files"), files: z.array(z.object({
+    id: z.string().uuid(), saved: timestamp, seconds: timestamp, pending: z.boolean(),
+  }).strict()) }).strict(),
+  z.object({
+    type: z.literal("recovery.status"), phase: z.enum(["running", "done", "cancelled", "failed"]),
+    id: z.string().uuid(), percent: z.number().int().min(0).max(100),
+    path: z.string().optional(), message: z.string(),
+  }).strict(),
+  z.object({ type: z.literal("warmup"), ready: z.boolean() }).strict(),
   z.object({ type: z.literal("state"), state: sessionState, vad: vadState }).strict(),
   z.object({ type: z.literal("devices"), devices: z.array(device) }).strict(),
   z.object({

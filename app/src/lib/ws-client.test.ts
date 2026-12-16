@@ -153,6 +153,31 @@ describe("SessionStore", () => {
     store.dispose();
   });
 
+  it("keeps earlier recordings visible while excluding them from new exports by default", () => {
+    const store = new SessionStore(client);
+    store.connect();
+    const socket = latestSocket();
+    socket.open();
+    const emit = (message: ServerMessage) => socket.receive(JSON.stringify(message));
+    const start = () => {
+      emit({ type: "state", state: "starting", vad: "idle" });
+      emit({ type: "state", state: "running", vad: "idle" });
+    };
+    emit({ type: "transcript.delta", segmentId: 1, seq: 1, text: "历史", tsMs: 10 });
+    store.toggleLatestBookmark();
+    start();
+    expect(store.exportSegments()).toEqual([]);
+    emit({ type: "transcript.delta", segmentId: 5, seq: 1, text: "本次", tsMs: 20 });
+    expect(formatExportContent(store.exportSegments(), "txt")).toBe("本次");
+    expect(formatExportContent(store.exportSegments(), "md")).not.toContain("历史");
+    store.setIncludePrevious(true);
+    expect(formatExportContent(store.exportSegments(), "txt")).toBe("历史\n\n本次");
+    start();
+    expect(store.exportSegments()).toEqual([]);
+    expect(store.getSnapshot().segments).toHaveLength(2);
+    store.dispose();
+  });
+
   it("selects the requested recording when segment IDs are reused", () => {
     const store = new SessionStore(client);
     store.connect();
@@ -248,4 +273,25 @@ describe("formatExportContent", () => {
     expect(formatExportContent([blank], "md")).toBe("");
     expect(formatExportContent([blank], "txt")).toBe("");
   });
+});
+
+it("sends recovery controls and keeps the live draft separate", () => {
+  const store = new SessionStore(client);
+  store.connect();
+  const ws = latestSocket();
+  ws.open();
+  const id = "00000000-0000-4000-8000-000000000001";
+  const receive = (message: ServerMessage) => ws.receive(JSON.stringify(message));
+  receive({ type: "segment.start", segmentId: 1, tsMs: 100 });
+  receive({ type: "transcript.delta", segmentId: 1, tsMs: 100, seq: 1, text: "现场原稿" });
+  store.listRecordings();
+  receive({ type: "recovery.files", files: [{ id, pending: true, saved: 100, seconds: 14 }] });
+  expect(store.getSnapshot().recoveryFiles?.[0]?.id).toBe(id);
+  store.recover(id);
+  receive({ type: "recovery.status", id, phase: "running", percent: 12, message: "正在补转" });
+  expect(store.getSnapshot().recovery?.percent).toBe(12);
+  store.cancelRecovery();
+  expect(ws.sent.slice(-3)).toEqual([{ type: "recovery.list" }, { type: "recovery.start", id }, { type: "recovery.cancel" }]);
+  expect(store.getSnapshot().segments[0]?.text).toBe("现场原稿");
+  store.dispose();
 });

@@ -43,7 +43,8 @@ export const VAD_SILENCE_THRESHOLD = 0.35;
 export const VAD_SPEECH_ONSET_WINDOWS = 2;
 export const MAX_PROMPT_CHARS = 250;
 
-export const ASR_CHUNK_MS = SHORT_FRAME_MS;
+export const ASR_CHUNK_MS = process.env.R2T2_CHUNK_MS === "160" ? SHORT_FRAME_MS : FRAME_MS;
+export const ASR_FINISH_TIMEOUT_MS = 120_000;
 export const ASR_UNFIXED_CHUNK_NUM = 1;
 export const ASR_UNFIXED_TOKEN_NUM = 1;
 
@@ -74,3 +75,10 @@ export const ASR_MODEL_PATH = resolve(
     resolve(PROJECT_ROOT, "models/Confucius4-R2T2-GGUF/r2t2-q8_0.gguf"),
 );
 export const DATA_DIR = resolve(process.env.DATA_DIR || resolve(PROJECT_ROOT, "data"));
+
+// Leave space for the silence tail within the offline model's 30 s window.
+export const BATCH_MAX_MS = 28_800;
+export const BATCH_MIN_MS = 14_400;
+export const BATCH_TAIL_MS = 5_000;
+export const BATCH_MAX_BYTES = samplesForMs(BATCH_MAX_MS) * BYTES_PER_SAMPLE_FRAME;
+export const BATCH_UNGUIDED_BYTES = Math.floor(26_000 / VAD_WINDOW_MS) * VAD_WINDOW_BYTES;

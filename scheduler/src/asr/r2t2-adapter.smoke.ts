@@ -80,11 +80,11 @@ async function main(path: string | undefined): Promise<void> {
       for (let sent = 0; sent < pcm.length; sent += FRAME_BYTES) {
         const frame = await readAt(file, Math.min(FRAME_BYTES, pcm.length - sent), pcm.offset + sent);
         stream.signal.throwIfAborted();
-        session.pushAudio(frame);
+        await session.pushAudio(frame);
         const frameEnd = startedAt + (sent + frame.length) * 1000 / (SAMPLE_RATE * SAMPLE_BYTES);
         await delay(Math.max(0, frameEnd - performance.now()), undefined, { signal: stream.signal });
       }
-      session.pushAudio(Buffer.alloc(TAIL_SILENCE_BYTES));
+      await session.pushAudio(Buffer.alloc(TAIL_SILENCE_BYTES));
       await session.finish();
     } catch (error) {
       session.abort();

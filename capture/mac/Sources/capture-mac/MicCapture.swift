@@ -34,6 +34,7 @@ final class MicCapture {
     private let availableBuffers = DispatchSemaphore(value: 8)
     private let stopLock = NSLock()
     private var stopRequested = false
+    private var deviceTimer: DispatchSourceTimer?
     private var signalSources: [DispatchSourceSignal] = []
     private var onExit: ((Error?) -> Void)?
 
@@ -51,7 +52,7 @@ final class MicCapture {
         frame.reserveCapacity(frameBytes)
     }
 
-    func start(deviceUID: String?, dumpPath: String?, onExit: @escaping (Error?) -> Void) throws {
+    func start(channel: Int, deviceUID: String?, dumpPath: String?, onExit: @escaping (Error?) -> Void) throws {
         try Self.authorize()
         let input = engine.inputNode
         if let deviceUID {
@@ -63,8 +64,8 @@ final class MicCapture {
         guard hardware.sampleRate > 0, hardware.channelCount > 0,
               format.sampleRate.isFinite, format.sampleRate > 0,
               format.commonFormat == .pcmFormatFloat32,
-              (1...2).contains(format.channelCount) else {
-            throw StartError.deviceUnavailable("Microphone has no supported Float32 input format")
+              let route = InputRoute(count: Int(format.channelCount), channel: channel) else {
+            throw StartError.deviceUnavailable("所选声道不可用，请检查音频输入和声道设置")
         }
 
         self.onExit = onExit
@@ -79,15 +80,26 @@ final class MicCapture {
 
         do {
             try queue.sync {
-                resampler = try Resampler(sampleRate: format.sampleRate, channels: Int(format.channelCount))
+                resampler = try Resampler(sampleRate: format.sampleRate, channels: route.indices.count)
                 wav = try dumpPath.map { try WavDump(path: $0) }
                 try prepareStdout()
             }
             input.installTap(onBus: 0, bufferSize: 1_024, format: nil) { buffer, _ in
-                self.enqueue(buffer, expectedFormat: format)
+                self.enqueue(buffer, expectedFormat: format, route: route)
             }
             do {
                 try engine.start()
+                if let deviceUID {
+                    let timer = DispatchSource.makeTimerSource(queue: .main)
+                    timer.schedule(deadline: .now() + 1, repeating: 1)
+                    timer.setEventHandler { [weak self] in
+                        if !listAudioDevices().contains(where: { $0.id == deviceUID }) {
+                            self?.requestStop(StartError.deviceUnavailable("所选输入已断开"))
+                        }
+                    }
+                    deviceTimer = timer
+                    timer.resume()
+                }
             } catch {
                 engine.stop()
                 input.removeTap(onBus: 0)
@@ -152,7 +164,7 @@ final class MicCapture {
         }
     }
 
-    private func enqueue(_ buffer: AVAudioPCMBuffer, expectedFormat: AVAudioFormat) {
+    private func enqueue(_ buffer: AVAudioPCMBuffer, expectedFormat: AVAudioFormat, route: InputRoute) {
         guard !isStopping else { return }
         let frames = Int(buffer.frameLength)
         guard frames > 0 else { return }
@@ -168,11 +180,14 @@ final class MicCapture {
         // The tap owns its sample memory only until the callback returns.
         let channels = Int(expectedFormat.channelCount)
         let samples: Samples
-        if expectedFormat.isInterleaved {
+        if expectedFormat.isInterleaved && channels == route.indices.count {
             samples = .interleaved(Array(UnsafeBufferPointer(start: data[0], count: frames * channels)))
         } else {
-            samples = .planar((0..<channels).map {
-                Array(UnsafeBufferPointer(start: data[$0], count: frames))
+            samples = .planar(route.indices.map { index in
+                if expectedFormat.isInterleaved {
+                    return (0..<frames).map { data[0][$0 * channels + index] }
+                }
+                return Array(UnsafeBufferPointer(start: data[index], count: frames))
             })
         }
         queue.async {
@@ -194,10 +209,13 @@ final class MicCapture {
         case .interleaved(let values): pcm = try resampler.process(interleaved: values)
         case .planar(let values): pcm = try resampler.process(planar: values)
         }
-        try wav?.write(pcm)
+        try appendPCM(pcm)
+    }
 
+    private func appendPCM(_ pcm: Data) throws {
+        try wav?.write(pcm)
         var index = pcm.startIndex
-        while index < pcm.endIndex, !isStopping {
+        while index < pcm.endIndex {
             let end = min(index + frameBytes - frame.count, pcm.endIndex)
             frame.append(contentsOf: pcm[index..<end])
             index = end
@@ -245,7 +263,7 @@ final class MicCapture {
             }
             if ready.data >= frameBytes { return true }
         }
-        return false
+        return true
     }
 
     private func writeFrame() throws {
@@ -256,7 +274,6 @@ final class MicCapture {
             var stopDeadline: DispatchTime?
             while offset < bytes.count {
                 if isStopping {
-                    if offset == 0 { return }
                     // Complete any frame whose write had already started.
                     let deadline = stopDeadline ?? (.now() + .seconds(1))
                     stopDeadline = deadline
@@ -320,6 +337,8 @@ final class MicCapture {
     }
 
     private func cancelSignals() {
+        deviceTimer?.cancel()
+        deviceTimer = nil
         signalSources.forEach { $0.cancel() }
         signalSources.removeAll()
     }
@@ -332,8 +351,13 @@ final class MicCapture {
             wav = nil
         }
         do {
-            if let wav, let resampler {
-                try wav.write(resampler.finish())
+            if processingError == nil, let resampler, stdoutFlags != -1 {
+                try appendPCM(resampler.finish())
+                if !frame.isEmpty {
+                    frame.append(Data(count: frameBytes - frame.count))
+                    try writeFrame()
+                    frame.removeAll()
+                }
             }
         } catch {
             try? wav?.close()
@@ -344,5 +368,14 @@ final class MicCapture {
 
     private static func posixError(_ code: Int32) -> NSError {
         NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+    }
+}
+
+/// Zero selects the program pair, or the only channel on a mono device.
+struct InputRoute {
+    let indices: [Int]
+    init?(count: Int, channel: Int) {
+        guard count > 0, (0...count).contains(channel) else { return nil }
+        indices = channel == 0 ? Array(0..<min(2, count)) : [channel - 1]
     }
 }

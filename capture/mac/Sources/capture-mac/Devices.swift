@@ -1,3 +1,4 @@
+import AudioToolbox
 import CoreAudio
 import Foundation
 
@@ -9,6 +10,8 @@ struct CaptureDevice: Encodable {
     let id: String
     let name: String
     let kind: Kind
+    var channels: Int?
+    var builtIn: Bool?
 }
 
 struct DeviceList: Encodable {
@@ -25,7 +28,23 @@ func listAudioDevices() -> [CaptureDevice] {
               let name = stringProperty(kAudioObjectPropertyName, of: deviceID) else {
             return nil
         }
-        return CaptureDevice(id: id, name: name, kind: .input)
+        address = propertyAddress(kAudioDevicePropertyStreamConfiguration, scope: kAudioObjectPropertyScopeInput)
+        var channels: Int?
+        if AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size) == noErr,
+           size >= MemoryLayout<AudioBufferList>.size {
+            let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+            defer { raw.deallocate() }
+            if AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, raw) == noErr {
+                let buffers = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+                channels = buffers.reduce(0) { $0 + Int($1.mNumberChannels) }
+            }
+        }
+        address = propertyAddress(kAudioDevicePropertyTransportType)
+        var transport: UInt32 = 0
+        size = UInt32(MemoryLayout<UInt32>.size)
+        let builtIn = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &transport) == noErr
+            && transport == kAudioDeviceTransportTypeBuiltIn
+        return CaptureDevice(id: id, name: name, kind: .input, channels: channels, builtIn: builtIn)
     }
     return inputs + [CaptureDevice(id: "system-default", name: "System Audio", kind: .system)]
 }

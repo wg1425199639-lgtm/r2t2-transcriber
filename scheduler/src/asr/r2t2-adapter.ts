@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { wavHeader } from "../wav.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import * as http from "node:http";
 import { tmpdir } from "node:os";
@@ -6,18 +8,35 @@ import { performance } from "node:perf_hooks";
 import { StringDecoder } from "node:string_decoder";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  ASR_CHUNK_MS, ASR_HOST, ASR_MODEL_PATH, ASR_PORT, ASR_SERVER_PATH,
+  ASR_CHUNK_MS, ASR_FINISH_TIMEOUT_MS, ASR_HOST, ASR_MODEL_PATH, ASR_PORT, ASR_SERVER_PATH,
   ASR_UNFIXED_CHUNK_NUM, ASR_UNFIXED_TOKEN_NUM, BYTES_PER_SAMPLE,
-  CHANNELS, FRAME_BYTES, MAX_PROMPT_CHARS, SAMPLE_FORMAT, SAMPLE_RATE,
+  BATCH_MAX_BYTES, CHANNELS, FRAME_BYTES, MAX_PROMPT_CHARS, SAMPLE_FORMAT, SAMPLE_RATE,
   TAIL_SILENCE_BYTES,
 } from "../config.js";
 import { ManagedProcess } from "../process-manager.js";
 import type { AsrAdapter, AsrSession, AsrSessionOptions } from "./adapter.js";
 
+export function waitForDrain(req: Pick<http.ClientRequest, "once" | "off">): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      req.off("drain", ready);
+      req.off("error", fail);
+      req.off("close", closed);
+    };
+    const ready = (): void => { cleanup(); resolve(); };
+    const fail = (error: Error): void => { cleanup(); reject(error); };
+    const closed = (): void => fail(new Error("ASR transport closed during PCM write"));
+    const timer = setTimeout(() => fail(new Error("ASR transport stalled during PCM write")), 30_000);
+    req.once("drain", ready);
+    req.once("error", fail);
+    req.once("close", closed);
+  });
+}
+
 const MODEL_ID = "r2t2-stream";
 const ENGINE_ADDRESS = { hostname: ASR_HOST, port: ASR_PORT, agent: false } as const;
 const STARTUP_TIMEOUT_MS = 60_000;
-const FINISH_TIMEOUT_MS = 5_000;
 const MAX_HEALTH_BYTES = 16 * 1024;
 const MAX_SSE_CHARS = 1024 * 1024;
 const MAX_QUEUED_PCM_BYTES = FRAME_BYTES * 32;
@@ -111,7 +130,7 @@ class R2T2Session implements AsrSession {
     req.flushHeaders();
   }
 
-  pushAudio(pcm: Buffer): void {
+  pushAudio(pcm: Buffer): void | Promise<void> {
     const req = this.request;
     if (!req || this.finishing) throw new Error("R2T2 session is no longer accepting audio");
     if (pcm.length % PCM_SAMPLE_BYTES !== 0) {
@@ -131,7 +150,8 @@ class R2T2Session implements AsrSession {
     if (trailingZeros === pcm.length) trailingZeros += this.trailingSilenceBytes;
     trailingZeros -= trailingZeros % PCM_SAMPLE_BYTES;
     this.trailingSilenceBytes = Math.min(TAIL_SILENCE_BYTES, trailingZeros);
-    req.write(pcm);
+    // Wait only on the inference side. The recorder keeps appending to AudioSpool.
+    if (!req.write(pcm)) return waitForDrain(req);
   }
 
   finish(): Promise<void> {
@@ -140,7 +160,7 @@ class R2T2Session implements AsrSession {
       this.finishing = true;
       this.finishTimer = setTimeout(() => {
         this.fail(new Error("R2T2 timed out waiting for final transcription"));
-      }, FINISH_TIMEOUT_MS);
+      }, ASR_FINISH_TIMEOUT_MS);
       const missingSilenceBytes = TAIL_SILENCE_BYTES - this.trailingSilenceBytes;
       if (missingSilenceBytes > 0) {
         req.write(TAIL_SILENCE.subarray(0, missingSilenceBytes));
@@ -293,6 +313,26 @@ export class R2T2Adapter implements AsrAdapter {
   private startPromise?: Promise<void>;
   private stopPromise?: Promise<void>;
 
+  constructor(private readonly mode: "streaming" | "offline" = "streaming") {}
+
+  private batchActive = false;
+  private readonly offlineId = "batch-" + randomUUID();
+
+  async transcribeBlock(pcm: Buffer, context: string): Promise<string> {
+    if (this.mode !== "offline" || this.batchActive || this.stopPromise || !this.server?.current?.pid) {
+      throw new Error("Offline engine unavailable or busy");
+    }
+    if (!pcm.length || pcm.length > BATCH_MAX_BYTES || pcm.length % PCM_SAMPLE_BYTES) {
+      throw new Error("Invalid offline PCM block");
+    }
+    this.batchActive = true;
+    try {
+      return await postBlock(pcm, context, this.offlineId);
+    } finally {
+      this.batchActive = false;
+    }
+  }
+
   start(): Promise<void> {
     if (this.stopPromise) return this.stopPromise.then(() => this.start());
     if (this.startPromise) return this.startPromise;
@@ -309,6 +349,7 @@ export class R2T2Adapter implements AsrAdapter {
   }
 
   async openSession(options: AsrSessionOptions): Promise<AsrSession> {
+    if (this.mode !== "streaming") throw new Error("Expected streaming engine");
     const starting = this.startPromise;
     if (!starting || this.stopPromise) throw new Error("R2T2 adapter is stopped");
     await starting;
@@ -353,12 +394,12 @@ export class R2T2Adapter implements AsrAdapter {
         send_timeout_ms: 30_000,
       },
       models: [{
-        id: MODEL_ID,
+        id: this.mode === "offline" ? this.offlineId : MODEL_ID,
         family: "confucius4_r2t2",
         path: ASR_MODEL_PATH,
         task: "asr",
-        mode: "streaming",
-        session_options: {
+        mode: this.mode,
+        session_options: this.mode === "offline" ? undefined : {
           "confucius4_r2t2.chunk_size_ms": ASR_CHUNK_MS,
           "confucius4_r2t2.unfixed_chunk_num": ASR_UNFIXED_CHUNK_NUM,
           "confucius4_r2t2.unfixed_token_num": ASR_UNFIXED_TOKEN_NUM,
@@ -409,4 +450,41 @@ export class R2T2Adapter implements AsrAdapter {
       this.configDir = undefined;
     }
   };
+}
+
+function postBlock(pcm: Buffer, context: string, model: string): Promise<string> {
+  const boundary = "r2t2-" + randomUUID();
+  const field = (key: string, value: string) =>
+    `--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`;
+  const prefix = Buffer.from(field("model", model) + field("language", "Chinese")
+    + (context ? field("prompt", context) : "")
+    + `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="part.wav"\r\n`
+    + "Content-Type: audio/wav\r\n\r\n");
+  const body = Buffer.concat([prefix, wavHeader(pcm.length + TAIL_SILENCE.length), pcm,
+    TAIL_SILENCE, Buffer.from(`\r\n--${boundary}--\r\n`)]);
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      ...ENGINE_ADDRESS, method: "POST", path: "/v1/audio/transcriptions",
+      signal: AbortSignal.timeout(ASR_FINISH_TIMEOUT_MS),
+      headers: { "Content-Type": `multipart/form-data; boundary=${boundary}`, "Content-Length": body.length },
+    }, (res) => {
+      let json = "";
+      res.setEncoding("utf8");
+      res.on("error", reject);
+      res.on("data", (chunk: string) => {
+        json += chunk;
+        if (json.length > MAX_SSE_CHARS) res.destroy(new Error("Offline response too large"));
+      });
+      res.once("end", () => {
+        try {
+          if (res.statusCode !== 200) throw new Error(`Offline ASR HTTP ${res.statusCode}`);
+          const data: unknown = JSON.parse(json);
+          if (!isObject(data) || typeof data.text !== "string") throw new Error("Invalid offline response");
+          resolve(data.text.trim());
+        } catch (error) { reject(error); }
+      });
+    });
+    req.once("error", reject);
+    req.end(body);
+  });
 }

@@ -1,9 +1,10 @@
+import { WAV_HEADER_BYTES, wavHeader } from "./wav.js";
 import { lstat, open, opendir, readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { WebSocket, WebSocketServer } from "ws";
-import { BYTES_PER_SAMPLE, CHANNELS, DATA_DIR, SAMPLE_RATE, WS_HOST, WS_PATH, WS_PORT } from "./config.js";
+import { BYTES_PER_SAMPLE, CHANNELS, DATA_DIR, WS_HOST, WS_PATH, WS_PORT } from "./config.js";
 import { PROTOCOL_VERSION, clientMessageSchema, type ClientMessage, type ServerMessage } from "./protocol.js";
 
 const LEVEL_BACKPRESSURE_BYTES = 65_536;
@@ -218,7 +219,6 @@ export class SchedulerWsServer {
 }
 
 const SAMPLE_BYTES = CHANNELS * BYTES_PER_SAMPLE;
-const WAV_HEADER_BYTES = 44;
 const AUDIO_CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
@@ -242,23 +242,6 @@ function validSessionId(id: string): boolean {
 function sendBody(req: IncomingMessage, res: ServerResponse, type: string, body: string): void {
   res.writeHead(200, { "Content-Type": type, "Content-Length": Buffer.byteLength(body) });
   res.end(req.method === "HEAD" ? undefined : body);
-}
-
-function wavHeader(pcmBytes: number): Buffer {
-  const header = Buffer.alloc(WAV_HEADER_BYTES);
-  header.write("RIFF", 0);
-  header.writeUInt32LE(WAV_HEADER_BYTES - 8 + pcmBytes, 4);
-  header.write("WAVEfmt ", 8);
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20);
-  header.writeUInt16LE(CHANNELS, 22);
-  header.writeUInt32LE(SAMPLE_RATE, 24);
-  header.writeUInt32LE(SAMPLE_RATE * SAMPLE_BYTES, 28);
-  header.writeUInt16LE(SAMPLE_BYTES, 32);
-  header.writeUInt16LE(BYTES_PER_SAMPLE * 8, 34);
-  header.write("data", 36);
-  header.writeUInt32LE(pcmBytes, 40);
-  return header;
 }
 
 function parseRange(range: string, total: number): { start: number; end: number } | undefined {

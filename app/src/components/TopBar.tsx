@@ -29,15 +29,21 @@ export function TopBar({
   onToggleOverlay,
   onToggleOverlayClickThrough,
 }: TopBarProps) {
-  const { connectionStatus, devices, level, sessionState } = useSessionStore();
+  const { connectionStatus, devices, level, sessionState, warnings, lastError, warmedUp, recovery } = useSessionStore();
   const [source, setSource] = useState<SourceSelection>({ source: "system" });
+  const [channel, setChannel] = useState(0);
+  const [fallback, setFallback] = useState(true);
+  const input = devices.find(d => d.id === source.deviceId && d.kind === "input");
+  const canFallback = !!input && !input.builtIn && devices.some(d => d.builtIn);
+  const notice = lastError ?? [...warnings].reverse().find(w => w.code === "AUDIO_ONLY" || w.code === "BACKUP_MIC") ?? warnings.at(-1);
   const [startedAtMs, setStartedAtMs] = useState<number | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const recording = sessionState === "running";
   const stopping = sessionState === "stopping";
   const captureActive = recording || stopping || sessionState === "starting";
-  const actionDisabled = connectionStatus !== "connected" || (captureActive && !recording);
-  const stoppingAction = recording || stopping;
+  const recovering = recovery?.phase === "running";
+  const actionDisabled = recovering || connectionStatus !== "connected" || stopping || (!captureActive && source.source === "mic" && !input);
+  const stoppingAction = captureActive;
   const OverlayLock = overlayClickThrough ? Lock : LockOpen;
   const lockTitle = overlayClickThrough ? "鼠标穿透已锁定，点击解锁拖拽" : "字幕可拖拽，点击锁定鼠标穿透";
 
@@ -61,12 +67,12 @@ export function TopBar({
 
   const toggleRecording = useCallback(() => {
     if (actionDisabled) return;
-    if (recording) {
+    if (captureActive) {
       sessionStore.stopSession();
     } else {
-      sessionStore.startSession(source.source, source.deviceId, 160);
+      sessionStore.startSession(source.source, source.deviceId, 160, input ? channel : undefined, canFallback && fallback);
     }
-  }, [actionDisabled, recording, source]);
+  }, [actionDisabled, captureActive, source, input, channel, canFallback, fallback]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -84,6 +90,7 @@ export function TopBar({
   }, [onToggleSidebar, toggleRecording]);
 
   return (
+    <>
     <header className={`@container flex h-11 shrink-0 select-none items-center gap-2 border-b border-[var(--border)] bg-[var(--bg)] pr-3 ${sidebarCollapsed ? "pl-[84px]" : "pl-3"}`}>
       <Button
         variant="ghost"
@@ -95,7 +102,18 @@ export function TopBar({
       >
         <PanelLeft size={16} strokeWidth={1.5} className="text-[var(--text-2)]" />
       </Button>
-      <SourcePicker devices={devices} value={source} onChange={setSource} disabled={captureActive} />
+      <SourcePicker devices={devices} value={source} onChange={next => { setSource(next); setChannel(0); }} disabled={captureActive} />
+      {!captureActive && <button className="text-xs shrink-0" onClick={() => sessionStore.refreshDevices()}>刷新音源</button>}
+      {input && (input.channels ?? 2) > 1 && (
+        <select aria-label="输入声道" className="bg-[var(--bg-elevated)] text-xs" disabled={captureActive}
+          value={channel} onChange={e => setChannel(Number(e.target.value))}>
+          <option value={0}>混合 1+2</option>
+          {Array.from({length: Math.min(input.channels ?? 2, 256)}, (_, i) =>
+            <option key={i} value={i+1}>声道 {i+1}</option>)}
+        </select>
+      )}
+      {canFallback && <label className="text-xs shrink-0"><input type="checkbox" checked={fallback} disabled={captureActive}
+        onChange={e => setFallback(e.target.checked)} /> 断连转内置麦</label>}
       <LevelMeter
         level={level}
         connectionStatus={connectionStatus}
@@ -103,6 +121,7 @@ export function TopBar({
         startedAtMs={startedAtMs}
       />
       <div aria-hidden="true" className="h-full min-w-0 flex-1" data-tauri-drag-region />
+      {!captureActive && connectionStatus === "connected" && <span className="hidden text-xs text-[var(--text-2)] @[52rem]:inline">{recovering ? `补转 ${recovery.percent}%` : warmedUp ? "引擎已预热" : "引擎未就绪"}</span>}
       <div className="flex shrink-0 items-center gap-1">
         <Button
           size="sm"
@@ -147,8 +166,10 @@ export function TopBar({
         onClick={toggleRecording}
         disabled={actionDisabled}
       >
-        {stoppingAction ? "停止" : "开始"}
+        {recovering ? "补转中" : stoppingAction ? "停止" : "开始"}
       </Button>
     </header>
+    {notice && <div role="status" className="bg-[var(--bg-elevated)] px-4 py-1 text-sm text-[var(--warn)]">{notice.msg}</div>}
+    </>
   );
 }

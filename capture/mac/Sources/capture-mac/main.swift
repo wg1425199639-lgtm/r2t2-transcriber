@@ -19,6 +19,7 @@ private enum FrameDuration: String {
 
 private struct CaptureOptions {
     let source: Source
+    let channel: Int
     let deviceID: String?
     let dumpWAVPath: String?
     let frameDuration: FrameDuration
@@ -31,6 +32,7 @@ private enum Command {
 
 private enum CaptureFlag: String {
     case source = "--source"
+    case channel = "--channel"
     case deviceID = "--device-id"
     case dumpWAV = "--dump-wav"
     case frameMS = "--frame-ms"
@@ -67,8 +69,12 @@ private func parseCommand(_ arguments: ArraySlice<String>) throws -> Command {
     guard let frameDuration = FrameDuration(rawValue: frameValue) else {
         throw InvalidArguments(message: "--frame-ms must be 160 or 320")
     }
+    guard let channel = Int(values[.channel] ?? "0"), (0...256).contains(channel) else {
+        throw InvalidArguments(message: "--channel must be 0 (mix) or 1...256")
+    }
     return .capture(CaptureOptions(
         source: source,
+        channel: channel,
         deviceID: values[.deviceID],
         dumpWAVPath: values[.dumpWAV],
         frameDuration: frameDuration
@@ -119,7 +125,7 @@ do {
             dispatchMain()
         case .mic:
             let capture = MicCapture(frameBytes: options.frameDuration.bytes)
-            try capture.start(deviceUID: options.deviceID, dumpPath: options.dumpWAVPath) { error in
+            try capture.start(channel: options.channel, deviceUID: options.deviceID, dumpPath: options.dumpWAVPath) { error in
                 if let error {
                     fail("INTERNAL_ERROR", error.localizedDescription, status: 5)
                 }

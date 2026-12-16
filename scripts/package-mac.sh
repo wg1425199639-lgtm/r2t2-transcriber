@@ -29,6 +29,7 @@ capture_bin=$(cd "$capture" && swift build -c release --arch arm64 --show-bin-pa
   cd scheduler
   npx --no-install tsc
   test -f dist/main.js
+  test -f dist/retranscribe.js
 )
 
 staging=$(mktemp -d "$tauri/.package-mac.XXXXXXXX")
@@ -47,9 +48,11 @@ install -m 755 "$server" "$resources/bin/audiocpp_server"
 install -m 755 "$node" "$resources/bin/node"
 cp "$vad" "$resources/models/silero_vad.onnx"
 cp LICENSE "$resources/licenses/R2T2-Transcriber.txt"
+cp scripts/notices/*.txt "$resources/licenses/"
 cp "$engine/LICENSE" "$resources/licenses/audio.cpp.txt"
 cp "$root/scheduler/package.json" "$resources/scheduler/"
 cp -R "$root/scheduler/dist" "$resources/scheduler/"
+find "$resources/scheduler/dist" -name '*.test.js' -delete
 
 for dependency in ws zod onnxruntime-common; do
   cp -RL "$root/scheduler/node_modules/$dependency" "$modules/"
@@ -134,6 +137,8 @@ bundle="$bundle_dir/macos/R2T2 Transcriber.app"
 bundled_resources="$bundle/Contents/Resources"
 test -f "$bundled_resources/scheduler/dist/main.js"
 test -f "$bundled_resources/models/silero_vad.onnx"
+"$node" scripts/redact-build-paths.mjs "$bundle/Contents/MacOS/r2t2-transcriber" \
+  "$bundled_resources/bin/capture-mac" "$bundled_resources/bin/audiocpp_server"
 for binary in "$bundled_resources/bin/"* \
   "$bundled_resources/scheduler/node_modules/onnxruntime-node/bin/napi-v6/darwin/arm64/"*.{node,dylib}; do
   /usr/bin/codesign --force --sign - "$binary"
@@ -144,6 +149,7 @@ done
 image_root="$staging/image"
 mkdir -p "$image_root" "$bundle_dir/dmg"
 /usr/bin/ditto "$bundle" "$image_root/R2T2 Transcriber.app"
+install -m 755 scripts/recover.command "$image_root/会后补转.command"
 ln -s /Applications "$image_root/Applications"
 dmg="$bundle_dir/dmg/R2T2-Transcriber-v$version-macos-arm64.dmg"
 /usr/bin/hdiutil create -volname "R2T2 Transcriber" -srcfolder "$image_root" \

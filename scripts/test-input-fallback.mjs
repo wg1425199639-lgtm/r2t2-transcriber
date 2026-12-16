@@ -1,0 +1,60 @@
+// Run from the project root after compiling scheduler. No access to hardware.
+import { spawn } from 'node:child_process';
+import { mkdtemp, readFile, readdir, writeFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { once } from 'node:events';
+import assert from 'node:assert/strict';
+const dir = await mkdtemp(join(tmpdir(), 'r2t2-device-'));
+const fake = join(dir,'capture');
+const port = 47838;
+await writeFile(fake, `#!/usr/bin/env node
+const a = process.argv.slice(2);
+if (a.includes('--list-devices')) {
+  console.log(JSON.stringify({devices:[{name:'Card',kind:'input',id:'card',channels:8},{name:'Backup',kind:'input',id:'backup',builtIn:true,channels:1}]}));
+} else if (a.includes('card') && a[a.indexOf('--channel')+1]==='8') {
+  process.stdout.write(Buffer.alloc(5120*5,1));
+  setInterval(()=>{},1000);
+} else if (a.includes('backup') && !a.includes('--channel')) {
+  setInterval(()=>process.stdout.write(Buffer.alloc(5120,2)),160);
+} else process.exit(2);
+`,{mode:0o700});
+const proc=spawn(process.execPath,['scheduler/dist/main.js','--port',String(port),'--engine','mock'],{
+  env:{...process.env, CAPTURE_PATH:fake, DATA_DIR:dir},stdio:['ignore','ignore','pipe']});
+const closed=once(proc,'close');
+let ws;
+const timeout = setTimeout(()=>proc.kill('SIGTERM'),15000);
+try {
+  await once(proc.stderr,'data');
+  proc.stderr.pipe(process.stderr);
+  ws = new WebSocket('ws://127.0.0.1:'+port+'/ws');
+  const send = obj=>ws.send(JSON.stringify(obj));
+  const events=[];
+  await new Promise((resolve,reject)=>{
+    ws.onopen=()=>send({type:'hello',v:1});
+    ws.onerror=()=>reject(new Error('connection failed'));
+    ws.onclose=()=>reject(new Error('unexpected close'));
+    ws.onmessage=({data})=>{
+      const m=JSON.parse(data);
+      events.push(m);
+      if(m.type==='hello.ok') send({type:'devices.list'});
+      if(m.type==='devices') send({type:'session.start',source:'mic',deviceId:'card',channel:8,fallback:true,frameMs:160});
+      if(m.type==='error') reject(new Error(m.msg));
+      if(m.code==='BACKUP_MIC') setTimeout(()=>send({type:'session.stop'}),900);
+      if(m.type==='state' && m.state==='idle' && events.some(e=>e.code==='BACKUP_MIC')) resolve();
+    };
+  });
+  const files=await readdir(join(dir,'sessions'));
+  const recording=await readFile(join(dir,'sessions',files.find(f=>f.endsWith('.pcm'))));
+  assert(recording.subarray(0,5120*5).equals(Buffer.alloc(5120*5,1)));
+  assert(recording.length>5120*5 && recording.subarray(5120*5).every(b=>b===2));
+  assert(!files.some(f=>f.endsWith('.pending')));
+  assert(events.some(m=>m.code==='NO_FRAMES'));
+  console.log('PASS simulated 8-channel stall -> built-in fallback, bytes:',recording.length);
+} finally {
+  clearTimeout(timeout);
+  ws?.close();
+  proc.kill('SIGTERM');
+  await closed;
+  await rm(dir,{recursive:true,force:true});
+}
