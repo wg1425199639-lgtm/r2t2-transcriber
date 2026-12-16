@@ -19,10 +19,11 @@ export interface ProofLlmCheckRequest {
   done: (result: { ok: boolean; currentEdits: Edit[]; previousEdits: Edit[]; detail?: string }) => void;
 }
 
-const REQUEST_TIMEOUT_MS = 12_000;
+const REQUEST_TIMEOUT_MS = 20_000;
 const TEST_TIMEOUT_MS = 5_000;
 const MAX_QUEUE_SIZE = 3;
 const MAX_SPAN_LEN = 8;
+const NON_CHAT_MODEL = /(?:^|[-_/])(embed|embedding|rerank|phonon|whisper|tts|asr|dflash\d*)(?:$|[-_/.])/i;
 
 const PUNCT_ONLY = /^[\s，。！？；：、“”‘’（）()《》【】\[\],.!?;:'"\-—…·、]+$/;
 const DIGITS_ONLY = /^[0-9０-９.,]+$/;
@@ -39,7 +40,12 @@ const SYSTEM_PROMPT = [
   "3. 仅输出严格 JSON 对象，不要解释，不要 markdown 代码块。",
   '4. 格式：{"current":"纠错后的当前句","previous":"纠错后的上一句（仅当提供了上一句且结合当前句确有明显误识别时修改，否则原样返回）"}',
   "5. 若某句无需修改，必须逐字原样返回。",
+  "6. 内部判断保持极简，直接输出 JSON，不要反复推敲。",
 ].join("\n");
+
+function pickDefaultModel(models: readonly string[]): string | undefined {
+  return models.find(id => !NON_CHAT_MODEL.test(id)) ?? models[0];
+}
 
 function authHeaders(apiKey: string): Record<string, string> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -254,7 +260,7 @@ export async function testLlmConnection(
 ): Promise<ProofLlmTestResult> {
   try {
     const models = await fetchAvailableModels(config.baseUrl, config.apiKey);
-    const chosen = config.model.trim() || models[0];
+    const chosen = config.model.trim() || pickDefaultModel(models);
     if (!chosen) {
       return {
         ok: false,
@@ -361,7 +367,7 @@ export class ProofLlmService {
     if (this.config.model.trim()) return this.config.model.trim();
     if (this.activeModel) return this.activeModel;
     const models = await fetchAvailableModels(this.config.baseUrl, this.config.apiKey, signal);
-    const first = models[0];
+    const first = pickDefaultModel(models);
     if (!first) throw new Error("本地服务未加载模型");
     this.activeModel = first;
     return first;
@@ -388,7 +394,9 @@ export class ProofLlmService {
       const model = await this.resolveModel(signal);
       const url = `${normalizeBaseUrl(this.config.baseUrl)}/chat/completions`;
       const expectedChars = job.current.length + (job.previous?.length ?? 0);
-      const maxTokens = Math.min(512, Math.max(96, Math.ceil(expectedChars * 2.5) + 48));
+      // Leave headroom for reasoning models (e.g. Qwen4) whose server keeps thinking enabled;
+      // non-thinking models still stop at EOS immediately after the short JSON object.
+      const maxTokens = Math.min(2048, Math.max(1024, Math.ceil(expectedChars * 3) + 768));
       const response = await fetch(url, {
         method: "POST",
         headers: authHeaders(this.config.apiKey),
@@ -421,10 +429,14 @@ export class ProofLlmService {
         throw new Error(`HTTP ${response.status}`);
       }
       const data = (await response.json()) as {
-        choices?: Array<{ message?: { content?: unknown } }>;
+        choices?: Array<{ finish_reason?: unknown; message?: { content?: unknown; reasoning_content?: unknown } }>;
       };
-      const content = data?.choices?.[0]?.message?.content;
+      const choice = data?.choices?.[0];
+      const content = choice?.message?.content;
       if (typeof content !== "string") throw new Error("模型返回为空");
+      if (!content.trim() && choice?.finish_reason === "length") {
+        throw new Error("模型思考过长导致输出被截断");
+      }
       const parsed = parseLlmJson(content);
       if (!parsed) throw new Error("模型输出不是有效 JSON");
 

@@ -73,15 +73,23 @@ describe("proof-llm parsing and diff guardrails", () => {
 
 describe("ProofLlmService against local OpenAI-compatible server", () => {
   it("auto-detects model, returns current and retroactive previous edits, and handles failure", async () => {
-    let failMode = false;
+    let failMode: "none" | "error" | "truncated" = "none";
+    let lastMaxTokens = 0;
     const server = createServer((req, res) => {
       if (req.url === "/v1/models") {
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ data: [{ id: "qwen3-4b-4bit" }] }));
+        res.end(JSON.stringify({
+          data: [
+            { id: "phonon-40m-multilingual" },
+            { id: "qwen4-35b-a3b-dflash2" },
+            { id: "qwen4-35b-a3b" },
+            { id: "text-embedding-nomic-embed-text-v1.5" },
+          ],
+        }));
         return;
       }
       if (req.url === "/v1/chat/completions") {
-        if (failMode) {
+        if (failMode === "error") {
           res.writeHead(500);
           res.end("boom");
           return;
@@ -89,11 +97,24 @@ describe("ProofLlmService against local OpenAI-compatible server", () => {
         const chunks: Buffer[] = [];
         req.on("data", (chunk: Buffer) => chunks.push(chunk));
         req.on("end", () => {
+          const parsedBody = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { max_tokens?: number };
+          lastMaxTokens = parsedBody.max_tokens ?? 0;
           res.writeHead(200, { "Content-Type": "application/json" });
+          if (failMode === "truncated") {
+            res.end(JSON.stringify({
+              choices: [{
+                finish_reason: "length",
+                message: { content: "", reasoning_content: "still thinking..." },
+              }],
+            }));
+            return;
+          }
           res.end(JSON.stringify({
             choices: [{
+              finish_reason: "stop",
               message: {
-                content: "<think>核对上下文</think>" + JSON.stringify({
+                reasoning_content: "核对上下文",
+                content: JSON.stringify({
                   previous: "政策以及领导的人名不出错",
                   current: "这个发言稿其实一般是定稿",
                 }),
@@ -115,7 +136,7 @@ describe("ProofLlmService against local OpenAI-compatible server", () => {
     try {
       const tested = await testLlmConnection({ baseUrl, model: "", apiKey: "" });
       expect(tested.ok).toBe(true);
-      expect(tested.activeModel).toBe("qwen3-4b-4bit");
+      expect(tested.activeModel).toBe("qwen4-35b-a3b");
 
       const statuses: string[] = [];
       const service = new ProofLlmService(
@@ -134,13 +155,27 @@ describe("ProofLlmService against local OpenAI-compatible server", () => {
         });
       });
 
+      expect(lastMaxTokens).toBeGreaterThanOrEqual(1024);
       expect(okResult).toEqual({
         ok: true,
         previousEdits: [{ offset: 8, from: "民", to: "名" }],
         currentEdits: [{ offset: 8, from: "八", to: "般" }],
       });
 
-      failMode = true;
+      failMode = "truncated";
+      const truncatedResult = await new Promise<{ ok: boolean; detail?: string }>((resolve) => {
+        service.submit({
+          context: [],
+          current: "测试思考截断提示",
+          hotwords: [],
+          background: "",
+          done: resolve,
+        });
+      });
+      expect(truncatedResult.ok).toBe(false);
+      expect(truncatedResult.detail).toContain("截断");
+
+      failMode = "error";
       // Trivial 1-2 char filler segments skip the HTTP call altogether.
       const trivialResult = await new Promise<{ ok: boolean; currentEdits: unknown[]; previousEdits: unknown[] }>((resolve) => {
         service.submit({
