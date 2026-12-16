@@ -3,6 +3,7 @@ import { appendFile, open, rename, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { R2T2Adapter } from "./asr/r2t2-adapter.js";
 import { blocks } from "./batch.js";
+import { combinePromptContext } from "./hotwords-store.js";
 import { writeReview } from "./review.js";
 import { BYTES_PER_SAMPLE, SAMPLE_RATE, CHANNELS } from "./config.js";
 import { SileroVad } from "./vad/silero.js";
@@ -40,12 +41,14 @@ export async function transcribeFile(path: string, dir: string, context: string,
     let current = first.value;
     let written = false;
     let consecutiveEmptyVoiced = 0;
+    let recentText = "";
     while (!current.done) {
       signal.throwIfAborted();
       const { pcm, start, end, voiced } = current.value;
+      const blockContext = combinePromptContext(context, recentText);
       // CPU segmentation can look ahead one block while Metal decodes the current block.
       const [result, lookahead] = await Promise.allSettled([
-        voiced ? api.transcribeBlock(pcm, context, signal) : Promise.resolve(""),
+        voiced ? api.transcribeBlock(pcm, blockContext, signal) : Promise.resolve(""),
         parts.next(),
       ]);
       if (result.status === "rejected") throw result.reason;
@@ -65,6 +68,7 @@ export async function transcribeFile(path: string, dir: string, context: string,
       }
       if (text) {
         await appendFile(draft, text + "\n");
+        recentText = (recentText + " " + text).slice(-160);
         written = true;
       }
       progress(Math.min(99, Math.floor(end * SAMPLE_RATE * CHANNELS * BYTES_PER_SAMPLE * 100 / size)));

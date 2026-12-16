@@ -12,7 +12,7 @@ import {
 const CONTEXT_SAMPLES = 64;
 const INPUT_SAMPLES = CONTEXT_SAMPLES + VAD_WINDOW_SAMPLES;
 const STATE_SHAPE = [2, 1, 128] as const;
-const PCM_SCALE = 32768;
+const INV_PCM_SCALE = 1 / 32768;
 
 export class SileroVad {
   private readonly audio = new Float32Array(INPUT_SAMPLES);
@@ -107,8 +107,16 @@ export class SileroVad {
   }
 
   private async infer(pcm: Buffer, offset: number): Promise<number> {
-    for (let i = 0; i < VAD_WINDOW_SAMPLES; i++) {
-      this.audio[CONTEXT_SAMPLES + i] = pcm.readInt16LE(offset + i * BYTES_PER_SAMPLE) / PCM_SCALE;
+    const byteOffset = pcm.byteOffset + offset;
+    if ((byteOffset & 1) === 0) {
+      const samples = new Int16Array(pcm.buffer, byteOffset, VAD_WINDOW_SAMPLES);
+      for (let i = 0; i < VAD_WINDOW_SAMPLES; i++) {
+        this.audio[CONTEXT_SAMPLES + i] = samples[i]! * INV_PCM_SCALE;
+      }
+    } else {
+      for (let i = 0; i < VAD_WINDOW_SAMPLES; i++) {
+        this.audio[CONTEXT_SAMPLES + i] = pcm.readInt16LE(offset + i * BYTES_PER_SAMPLE) * INV_PCM_SCALE;
+      }
     }
 
     await this.session.run(this.feeds, this.outputs);

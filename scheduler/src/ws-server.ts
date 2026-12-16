@@ -15,6 +15,7 @@ export class SchedulerWsServer {
   private httpServer?: Server;
   private startup?: Promise<void>;
   private closing?: Promise<void>;
+  private readonly captionClients = new WeakSet<WebSocket>();
 
   constructor(
     private readonly onMessage: (ws: WebSocket, message: ClientMessage) => void | Promise<void>,
@@ -69,6 +70,9 @@ export class SchedulerWsServer {
           this.send(ws, { type: "error", code: "INVALID_MESSAGE", msg: "Invalid scheduler WS message" });
           return;
         }
+        if (message.data.type === "hello" && message.data.role === "caption") {
+          this.captionClients.add(ws);
+        }
         void this.dispatch(ws, message.data);
       });
     });
@@ -91,7 +95,10 @@ export class SchedulerWsServer {
   }
 
   broadcast(msg: ServerMessage): void {
-    for (const ws of this.server?.clients ?? []) this.send(ws, msg);
+    for (const ws of this.server?.clients ?? []) {
+      if (msg.type === "level" && this.captionClients.has(ws)) continue;
+      this.send(ws, msg);
+    }
   }
 
   send(ws: WebSocket, msg: ServerMessage): void {
@@ -302,21 +309,67 @@ const CAPTION_HTML = `<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>直播字幕</title>
 <style>
-  html, body { background: transparent; margin: 0; overflow: hidden; }
+  html, body { background: transparent; margin: 0; overflow: hidden; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
   #caption {
-    position: fixed; inset: auto 16px 12px; margin: auto; max-width: 30em;
-    color: #F2F2F5; font: 28px/1.55 "PingFang SC", sans-serif; text-align: center;
-    text-shadow: 0 2px 6px rgba(0,0,0,0.9); overflow-wrap: anywhere;
-    max-height: 3.1em; overflow: hidden; white-space: pre-wrap;
+    position: fixed; inset: auto 16px var(--caption-bottom, 12px); margin: auto;
+    max-width: min(36em, calc(100vw - 32px));
+    color: var(--caption-color, #F7F7FA);
+    font-family: var(--caption-font, "Hiragino Sans GB", "PingFang SC", "Sarasa UI SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif);
+    font-size: var(--caption-size, 28px);
+    font-weight: var(--caption-weight, 600);
+    line-height: 1.48;
+    letter-spacing: 0.04em;
+    text-align: center;
+    -webkit-text-stroke: 0.14em rgba(0, 0, 0, 0.86);
+    paint-order: stroke fill;
+    text-shadow: 0 2px 8px rgba(0, 0, 0, 0.78);
+    overflow-wrap: anywhere;
+    max-height: calc(var(--caption-lines, 2) * 1.48em);
+    overflow: hidden; white-space: pre-wrap;
     opacity: 0; transition: opacity 480ms ease-out;
   }
   #caption.visible { opacity: 1; transition-duration: 120ms; }
-  .hit { background: rgba(91,141,239,0.28); border-radius: 3px; }
+  .hit { background: rgba(91,141,239,0.28); border-radius: 3px; padding: 0 0.08em; }
 </style>
 <div id="caption"></div>
 <script>
   const caption = document.getElementById("caption");
-  const MAX_CLAUSE_CHARS = 28;
+  const FONT_PRESETS = {
+    heiti: '"Hiragino Sans GB", "PingFang SC", "Sarasa UI SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif',
+    pingfang: '"PingFang SC", -apple-system, "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif',
+    sarasa: '"Sarasa UI SC", "Hiragino Sans GB", "PingFang SC", "Noto Sans CJK SC", sans-serif',
+    songti: '"Songti SC", "Noto Serif CJK SC", "STSong", serif',
+  };
+  const params = new URLSearchParams(location.search);
+  const clampInt = (raw, min, max) => {
+    if (raw === null || raw === "") return undefined;
+    const n = Math.round(Number(raw));
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : undefined;
+  };
+  const fixedSize = clampInt(params.get("size") ?? params.get("fontSize"), 16, 120);
+  const fixedLines = clampInt(params.get("lines") ?? params.get("maxLines"), 1, 6);
+  const fixedChars = clampInt(params.get("chars") ?? params.get("maxChars"), 10, 120);
+  const fixedWeight = clampInt(params.get("weight"), 300, 900);
+  const fixedBottom = clampInt(params.get("bottom"), 0, 400);
+  const fixedColor = (params.get("color") || "").replace(/^#/, "");
+  const rawFont = (params.get("font") || "").trim().toLowerCase();
+  const fixedFont = Object.prototype.hasOwnProperty.call(FONT_PRESETS, rawFont) ? rawFont : undefined;
+  if (fixedWeight !== undefined) caption.style.setProperty("--caption-weight", String(fixedWeight));
+  if (fixedBottom !== undefined) caption.style.setProperty("--caption-bottom", fixedBottom + "px");
+  if (/^[0-9a-fA-F]{3,8}$/.test(fixedColor)) caption.style.setProperty("--caption-color", "#" + fixedColor);
+
+  let maxClauseChars = fixedChars ?? 28;
+  function applyStyle(style) {
+    const size = fixedSize ?? clampInt(style?.fontSize, 16, 120) ?? 28;
+    const lines = fixedLines ?? clampInt(style?.maxLines, 1, 6) ?? 2;
+    const chars = fixedChars ?? clampInt(style?.maxChars, 10, 120) ?? 28;
+    const preset = fixedFont ?? (Object.prototype.hasOwnProperty.call(FONT_PRESETS, style?.fontPreset) ? style.fontPreset : "heiti");
+    caption.style.setProperty("--caption-size", size + "px");
+    caption.style.setProperty("--caption-lines", String(lines));
+    caption.style.setProperty("--caption-font", FONT_PRESETS[preset]);
+    maxClauseChars = chars;
+    render();
+  }
   let segmentText = "";
   let segment;
   let renderedSegment;
@@ -332,7 +385,7 @@ const CAPTION_HTML = `<!doctype html>
   function render() {
     const clauses = segmentText.split(/[，。！？；：!?;\\n]+|,(?!\\d)/u).map((part) => part.trim()).filter(Boolean);
     const latestClause = (clauses.at(-1) ?? "").replace(/[，,。！？!?；;：:、…]+$/u, "").trimEnd();
-    const clause = Array.from(latestClause).slice(-MAX_CLAUSE_CHARS).join("");
+    const clause = Array.from(latestClause).slice(-maxClauseChars).join("");
     const nodes = document.createDocumentFragment();
     let plainStart = 0;
     for (let i = 0; i < clause.length;) {
@@ -365,7 +418,7 @@ const CAPTION_HTML = `<!doctype html>
     socket.addEventListener("open", () => {
       retryMs = 250;
       segment = undefined;
-      socket.send(JSON.stringify({ type: "hello", v: ${PROTOCOL_VERSION} }));
+      socket.send(JSON.stringify({ type: "hello", v: ${PROTOCOL_VERSION}, role: "caption" }));
       socket.send(JSON.stringify({ type: "hotwords.get" }));
     });
     socket.addEventListener("message", ({ data }) => {
@@ -374,6 +427,13 @@ const CAPTION_HTML = `<!doctype html>
         segmentText = "";
         segment = renderedSegment = lastDelta = undefined;
         render();
+      } else if (message.type === "caption.style") {
+        applyStyle(message);
+        if (segmentText.trim()) {
+          caption.classList.add("visible");
+          clearTimeout(hideTimer);
+          hideTimer = setTimeout(() => caption.classList.remove("visible"), 5000);
+        }
       } else if (message.type === "hotwords") {
         hotwords = message.hotwords.filter(Boolean).sort((a, b) => b.length - a.length);
         render();
@@ -406,6 +466,7 @@ const CAPTION_HTML = `<!doctype html>
     });
   }
 
+  applyStyle({});
   window.addEventListener("resize", () => { caption.scrollTop = caption.scrollHeight; });
   window.addEventListener("pagehide", () => {
     stopped = true;

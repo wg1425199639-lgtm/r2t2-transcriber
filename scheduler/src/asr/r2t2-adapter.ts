@@ -36,6 +36,7 @@ export function waitForDrain(req: Pick<http.ClientRequest, "once" | "off">): Pro
 
 const MODEL_ID = "r2t2-stream";
 const ENGINE_ADDRESS = { hostname: ASR_HOST, port: ASR_PORT, agent: false } as const;
+const ENGINE_KEEPALIVE_AGENT = new http.Agent({ keepAlive: true, maxSockets: 2 });
 const STARTUP_TIMEOUT_MS = 60_000;
 const MAX_HEALTH_BYTES = 16 * 1024;
 const MAX_SSE_CHARS = 1024 * 1024;
@@ -50,7 +51,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 function checkHealth(signal: AbortSignal, timeoutMs: number): Promise<boolean> {
   return new Promise((resolve) => {
-    const req = http.request({ ...ENGINE_ADDRESS, path: "/health", signal }, (res) => {
+    const req = http.request({ hostname: ASR_HOST, port: ASR_PORT, agent: ENGINE_KEEPALIVE_AGENT, path: "/health", signal }, (res) => {
       let body = "";
       res.setEncoding("utf8");
       res.on("data", (chunk: string) => {
@@ -404,6 +405,7 @@ export class R2T2Adapter implements AsrAdapter {
           "confucius4_r2t2.chunk_size_ms": ASR_CHUNK_MS,
           "confucius4_r2t2.unfixed_chunk_num": ASR_UNFIXED_CHUNK_NUM,
           "confucius4_r2t2.unfixed_token_num": ASR_UNFIXED_TOKEN_NUM,
+          "confucius4_r2t2.rollback_punctuation": true,
         },
       }],
     }));
@@ -475,7 +477,7 @@ function postBlock(pcm: Buffer, context: string, model: string, signal?: AbortSi
       fn();
     };
     const req = http.request({
-      ...ENGINE_ADDRESS, method: "POST", path: "/v1/audio/transcriptions",
+      hostname: ASR_HOST, port: ASR_PORT, agent: ENGINE_KEEPALIVE_AGENT, method: "POST", path: "/v1/audio/transcriptions",
       signal: requestSignal,
       headers: { "Content-Type": `multipart/form-data; boundary=${boundary}`, "Content-Length": body.length },
     }, (res) => {

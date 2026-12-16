@@ -20,7 +20,7 @@
 
 ### 快速补转
 
-1. 打开侧栏，在顶部确认版本为 v0.3.7。开始前请退出其他版本，避免连接到旧的调度服务。
+1. 打开侧栏，在顶部确认版本为 v0.3.8。开始前请退出其他版本，避免连接到旧的调度服务。
 2. 结束录音后，在「会后补转」里选取最近 50 条本地录音中的一条。异常中断的录音会标记「待恢复」。先核对当前热词，特别是姓名和机构名。
 3. 点击「开始补转」。可查看进度并取消。补转期间无法同时开始录音，结束后自动切回实时引擎。
 4. 点击「定位上次补转稿」查看结果。每次生成独立目录，位于 `~/Library/Application Support/com.r2t2.transcriber/data/补转/`。人名、数字、否定词和引语请对照原音核实。
@@ -31,7 +31,7 @@
 
 ### 方式一 · 下载 Release 安装镜像
 
-1. 从 [GitHub Releases](https://github.com/wg1425199639-lgtm/r2t2-transcriber/releases/tag/v0.3.7) 下载并打开 `R2T2-Transcriber-v0.3.7-macos-arm64.dmg`，将 **R2T2 Transcriber.app** 拖到 **Applications**。发行包内置 Node.js、调度服务、采集工具、推理引擎及 VAD 模型。
+1. 从 [GitHub Releases](https://github.com/wg1425199639-lgtm/r2t2-transcriber/releases/tag/v0.3.8) 下载并打开 `R2T2-Transcriber-v0.3.8-macos-arm64.dmg`，将 **R2T2 Transcriber.app** 拖到 **Applications**。发行包内置 Node.js、调度服务、采集工具、推理引擎及 VAD 模型。
 2. 已有本地模型可跳过此步。首次使用时，在终端下载约 2.48 GB 的 Q8_0 权重。下载完成后即可离线使用。
 
    ```sh

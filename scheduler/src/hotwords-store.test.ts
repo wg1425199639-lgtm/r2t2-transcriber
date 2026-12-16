@@ -52,6 +52,11 @@ describe("HotwordsStore", () => {
 
     store.set({ hotwords: [], background: "字".repeat(MAX_PROMPT_CHARS + 1) });
     expect(store.toPromptContext()).toHaveLength(MAX_PROMPT_CHARS);
+    expect(store.toPromptContext("最近刚说过的二十二G内存")).toHaveLength(MAX_PROMPT_CHARS);
+
+    store.set({ hotwords: ["人名"], background: "" });
+    expect(store.toPromptContext("前面提到过需要二十二G的内存")).toBe("人名; 前面提到过需要二十二G的内存");
+    expect(store.toPromptContext("甲".repeat(200)).length).toBeLessThanOrEqual(MAX_PROMPT_CHARS);
   });
 });
 

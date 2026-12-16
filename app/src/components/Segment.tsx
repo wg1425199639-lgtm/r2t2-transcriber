@@ -84,16 +84,17 @@ export const Segment = memo(function Segment({ segment, hotwords, onUndo, isPlay
         {bookmarked && (
           <span aria-hidden="true" className="absolute -left-2 top-[0.25em] bottom-[0.25em] w-[2px] rounded-full bg-[var(--accent)]" />
         )}
-        <p className={`select-text leading-[1.75] [overflow-wrap:anywhere] [white-space:pre-wrap]${active ? "" : " [content-visibility:auto] [contain-intrinsic-size:auto_1lh]"}`}>
+        <p className={`select-text leading-[1.85] [overflow-wrap:anywhere] [white-space:pre-wrap]${active ? "" : " [content-visibility:auto] [contain-intrinsic-size:auto_1lh]"}`}>
           {parts.map((part) => {
             const start = offset;
             offset += part.text.length;
-            const edits = onUndo && segment.edits?.filter(e => !e.undone && e.offset >= start && e.offset < offset);
+            const edits = onUndo && segment.edits?.filter(e => !e.undone && e.offset >= start && e.offset + e.from.length <= offset);
             if (onUndo && edits?.length) {
               let cursor = start;
               return <Fragment key={start}>{edits.map(edit => {
+                if (edit.offset < cursor) return null;
                 const prefix = text.slice(cursor, edit.offset);
-                cursor = edit.offset + 1;
+                cursor = edit.offset + edit.from.length;
                 const hint = `原文「${edit.from}」，点击还原`;
                 return <Fragment key={edit.offset}>{prefix}<button
                   type="button" title={hint} aria-label={`${edit.to}，${hint}`}

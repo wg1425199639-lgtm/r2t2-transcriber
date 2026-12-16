@@ -9,10 +9,16 @@ type Diagnostic = Pick<Message<"error">, "code" | "msg">;
 type Edit = Message<"proof.result">["edits"][number] & { undone?: boolean };
 
 export function displayedText(segment: TranscriptSegment): string {
-  if (!segment.edits?.length) return segment.text;
-  const chars = segment.text.split("");
-  for (const edit of segment.edits) if (!edit.undone) chars[edit.offset] = edit.to;
-  return chars.join("");
+  const active = segment.edits?.filter(e => !e.undone);
+  if (!active?.length) return segment.text;
+  let out = "";
+  let cursor = 0;
+  for (const edit of active) {
+    if (edit.offset < cursor || !segment.text.startsWith(edit.from, edit.offset)) continue;
+    out += segment.text.slice(cursor, edit.offset) + edit.to;
+    cursor = edit.offset + edit.from.length;
+  }
+  return out + segment.text.slice(cursor);
 }
 
 export interface TranscriptSegment {
@@ -29,6 +35,10 @@ export interface TranscriptSegment {
 export interface SessionSnapshot {
   proofStatus?: Message<"proof.status">["status"];
   proofEnabled?: boolean;
+  proofLlm?: Omit<Message<"proof.llm.config">, "type">;
+  proofLlmTest?: Omit<Message<"proof.llm.test.result">, "type">;
+  proofLlmTesting?: boolean;
+  captionStyle: Omit<Message<"caption.style">, "type">;
   connectionStatus: ConnectionStatus;
   warmedUp?: boolean;
   recoveryFiles?: Message<"recovery.files">["files"];
@@ -59,6 +69,7 @@ const MAX_WARNINGS = 100;
 
 export class SessionStore {
   private snapshot: SessionSnapshot = {
+    captionStyle: { fontSize: 28, maxLines: 2, maxChars: 28, fontPreset: "heiti" },
     connectionStatus: "disconnected",
     engine: null,
     sessionState: "idle",
@@ -78,8 +89,14 @@ export class SessionStore {
   private proofTimer?: ReturnType<typeof setTimeout>;
   private proofId = 0;
   private readonly checks = new Map<number, { segmentId: number; startedAtMs: number; base: number; text: string }>();
+  private readonly lastProofChecked = new Map<number, string>();
+  private readonly llmChecks = new Map<number, {
+    current: { segmentId: number; startedAtMs: number; text: string };
+    previous?: { segmentId: number; startedAtMs: number; text: string };
+  }>();
   private readonly overlay = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("view") === "overlay";
   private readonly listeners = new Set<() => void>();
+  private readonly levelListeners = new Set<() => void>();
   private readonly segmentProgress = new Map<number, SegmentProgress>();
   private readonly unsubscribeClient: Array<() => void>;
 
@@ -99,9 +116,16 @@ export class SessionStore {
 
   getSnapshot = (): SessionSnapshot => this.snapshot;
 
+  getLevel = (): SessionSnapshot["level"] => this.snapshot.level;
+
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
+  };
+
+  subscribeLevel = (listener: () => void): (() => void) => {
+    this.levelListeners.add(listener);
+    return () => { this.levelListeners.delete(listener); };
   };
 
   connect = (): void => this.client.connect();
@@ -114,6 +138,7 @@ export class SessionStore {
     this.close();
     for (const unsubscribe of this.unsubscribeClient) unsubscribe();
     this.listeners.clear();
+    this.levelListeners.clear();
   }
 
   startSession = (source: StartSession["source"], deviceId?: string, frameMs?: StartSession["frameMs"], channel?: number, fallback?: boolean): boolean =>
@@ -130,6 +155,21 @@ export class SessionStore {
 
   setHotwords = (hotwords: string[], background: string): boolean =>
     this.client.send({ type: "hotwords.set", hotwords, background });
+
+  setCaptionStyle = (style: Omit<Message<"caption.style">, "type">): boolean => {
+    this.update({ captionStyle: style });
+    return this.client.send({ type: "caption.style.set", ...style });
+  };
+
+  setProofLlmConfig = (config: { enabled: boolean; baseUrl: string; model: string; apiKey: string }): boolean =>
+    this.client.send({ type: "proof.llm.set", ...config });
+
+  testProofLlm = (config: { baseUrl: string; model: string; apiKey: string }): boolean => {
+    this.update({ proofLlmTesting: true, proofLlmTest: undefined });
+    const sent = this.client.send({ type: "proof.llm.test", ...config });
+    if (!sent) this.update({ proofLlmTesting: false });
+    return sent;
+  };
 
   refreshDevices = (): boolean => this.client.send({ type: "devices.list" });
 
@@ -168,11 +208,15 @@ export class SessionStore {
     clearTimeout(this.proofTimer);
     this.proofTimer = undefined;
     this.checks.clear();
+    this.lastProofChecked.clear();
+    this.llmChecks.clear();
   }
 
   private scheduleCheck(segmentId: number, final: boolean): void {
     if (!this.snapshot.proofEnabled || this.snapshot.proofStatus !== "ready" ||
         this.snapshot.sessionState === "idle" || this.overlay) return;
+    // Skip redundant MacBERT CPU work during live speech while Small LLM is active and healthy.
+    if (!final && this.snapshot.proofLlm?.enabled && this.snapshot.proofLlm.status !== "error") return;
     // Throttle instead of debouncing so uninterrupted speech still gets checked.
     if (!final && this.proofTimer !== undefined) return;
     const run = () => {
@@ -181,6 +225,9 @@ export class SessionStore {
       const segment = index === undefined ? undefined : this.snapshot.segments[index];
       if (!segment || segment.text.length < 5 || this.client.connectionStatus !== "connected") return;
       const text = segment.text.slice(-80);
+      if (!final && this.lastProofChecked.get(segmentId) === text) return;
+      this.lastProofChecked.set(segmentId, text);
+      if (final) this.lastProofChecked.delete(segmentId);
       const requestId = ++this.proofId;
       this.checks.delete(requestId - 4);
       this.checks.set(requestId, { segmentId, startedAtMs: segment.startedAtMs, base: segment.text.length - text.length, text });
@@ -192,6 +239,81 @@ export class SessionStore {
     } else this.proofTimer = setTimeout(run, 800);
   }
 
+  private scheduleLlmCheck(segmentId: number): boolean {
+    if (!this.snapshot.proofEnabled || !this.snapshot.proofLlm?.enabled ||
+        this.snapshot.sessionState === "idle" || this.overlay ||
+        this.client.connectionStatus !== "connected") return false;
+    const index = this.segmentProgress.get(segmentId)?.index;
+    if (index === undefined) return false;
+    const segment = this.snapshot.segments[index];
+    if (!segment || segment.text.trim().length < 2 || segment.text.length > 400) return false;
+
+    const prior: TranscriptSegment[] = [];
+    for (let i = index - 1; i >= this.snapshot.recordingStart && prior.length < 3; i--) {
+      const candidate = this.snapshot.segments[i];
+      if (candidate && !candidate.active && candidate.text.trim().length > 0) prior.push(candidate);
+    }
+    const previous = prior[0] && prior[0].text.length <= 400 ? prior[0] : undefined;
+    const context = prior
+      .slice(previous ? 1 : 0, previous ? 3 : 2)
+      .reverse()
+      .map(item => displayedText(item).slice(0, 400));
+
+    const requestId = ++this.proofId;
+    this.llmChecks.delete(requestId - 8);
+    this.llmChecks.set(requestId, {
+      current: { segmentId: segment.segmentId, startedAtMs: segment.startedAtMs, text: segment.text },
+      ...(previous ? { previous: { segmentId: previous.segmentId, startedAtMs: previous.startedAtMs, text: previous.text } } : {}),
+    });
+    return this.client.send({
+      type: "proof.llm.check",
+      requestId,
+      context,
+      ...(previous ? { previous: previous.text } : {}),
+      current: segment.text,
+    });
+  }
+
+  private mergeSegmentEdits(
+    segment: TranscriptSegment,
+    incoming: readonly Message<"proof.result">["edits"][number][],
+    base: number,
+    expectedText: string,
+    replaceActive: boolean,
+  ): TranscriptSegment | null {
+    if (!incoming.length || !segment.text.startsWith(expectedText, base)) return null;
+    let edits = segment.edits?.slice() ?? [];
+    let changed = false;
+    for (const edit of incoming) {
+      const offset = base + edit.offset;
+      const end = offset + edit.from.length;
+      if (!expectedText.startsWith(edit.from, edit.offset) || !segment.text.startsWith(edit.from, offset)) continue;
+      if (this.snapshot.hotwords.some(word => {
+        if (!word) return false;
+        let fromIndex = Math.max(0, offset - word.length + 1);
+        while (fromIndex < end) {
+          const at = segment.text.indexOf(word, fromIndex);
+          if (at < 0 || at >= end) break;
+          if (at + word.length > offset) return true;
+          fromIndex = at + 1;
+        }
+        return false;
+      })) continue;
+      const overlapping = edits.filter(prev => prev.offset < end && prev.offset + prev.from.length > offset);
+      if (overlapping.some(prev => prev.undone)) continue;
+      if (overlapping.length) {
+        if (!replaceActive) continue;
+        if (overlapping.length === 1 && overlapping[0].offset === offset &&
+            overlapping[0].from === edit.from && overlapping[0].to === edit.to) continue;
+        edits = edits.filter(prev => !(prev.offset < end && prev.offset + prev.from.length > offset));
+      }
+      edits.push({ ...edit, offset });
+      changed = true;
+    }
+    if (!changed) return null;
+    return { ...segment, edits: edits.sort((a, b) => a.offset - b.offset) };
+  }
+
   private applyChecks(message: Message<"proof.result">): void {
     const check = this.checks.get(message.requestId);
     this.checks.delete(message.requestId);
@@ -200,19 +322,43 @@ export class SessionStore {
     if (index === undefined) return;
     const segments = this.snapshot.segments.slice();
     const segment = segments[index];
-    if (!segment || segment.startedAtMs !== check.startedAtMs || !segment.text.startsWith(check.text, check.base)) return;
-    const edits = segment.edits?.slice() ?? [];
-    for (const edit of message.edits) {
-      const offset = check.base + edit.offset;
-      if (check.text[edit.offset] !== edit.from || edits.some(previous => previous.offset === offset)) continue;
-      if (this.snapshot.hotwords.some(word => {
-        const at = segment.text.indexOf(word, Math.max(0, offset - word.length + 1));
-        return at >= 0 && at <= offset;
-      })) continue;
-      edits.push({ ...edit, offset });
-    }
-    segments[index] = { ...segment, edits: edits.sort((a, b) => a.offset - b.offset) };
+    if (!segment || segment.startedAtMs !== check.startedAtMs) return;
+    const updated = this.mergeSegmentEdits(segment, message.edits, check.base, check.text, false);
+    if (!updated) return;
+    segments[index] = updated;
     this.update({ segments });
+  }
+
+  private applyLlmChecks(message: Message<"proof.llm.result">): void {
+    const check = this.llmChecks.get(message.requestId);
+    this.llmChecks.delete(message.requestId);
+    if (!check || !this.snapshot.proofEnabled) return;
+    if (!message.ok) {
+      this.scheduleCheck(check.current.segmentId, true);
+      return;
+    }
+    if (!message.currentEdits.length && !message.previousEdits.length) return;
+    const segments = this.snapshot.segments.slice();
+    let changed = false;
+    const applyOne = (
+      target: { segmentId: number; startedAtMs: number; text: string } | undefined,
+      edits: Message<"proof.llm.result">["currentEdits"],
+    ) => {
+      if (!target || !edits.length) return;
+      const mapped = this.segmentProgress.get(target.segmentId)?.index;
+      const index = mapped !== undefined && segments[mapped]?.startedAtMs === target.startedAtMs
+        ? mapped
+        : segments.findIndex(s => s.segmentId === target.segmentId && s.startedAtMs === target.startedAtMs);
+      if (index < 0) return;
+      const updated = this.mergeSegmentEdits(segments[index], edits, 0, target.text, true);
+      if (updated) {
+        segments[index] = updated;
+        changed = true;
+      }
+    };
+    applyOne(check.previous, message.previousEdits);
+    applyOne(check.current, message.currentEdits);
+    if (changed) this.update({ segments });
   }
 
   clearTranscript = (): void => {
@@ -284,6 +430,20 @@ export class SessionStore {
       case "proof.result":
         this.applyChecks(message);
         break;
+      case "proof.llm.config": {
+        const { type: _type, ...proofLlm } = message;
+        if (!proofLlm.enabled) this.llmChecks.clear();
+        this.update({ proofLlm });
+        break;
+      }
+      case "proof.llm.test.result": {
+        const { type: _type, ...proofLlmTest } = message;
+        this.update({ proofLlmTest, proofLlmTesting: false });
+        break;
+      }
+      case "proof.llm.result":
+        this.applyLlmChecks(message);
+        break;
       case "warmup":
         this.update({ warmedUp: message.ready });
         break;
@@ -295,12 +455,18 @@ export class SessionStore {
         const lastNonSilentTsMs = rmsDb > NON_SILENT_RMS_DB
           ? tsMs
           : this.snapshot.level.lastNonSilentTsMs;
-        this.update({ level: { rmsDb, peakDb, tsMs, lastNonSilentTsMs } });
+        this.snapshot.level = { rmsDb, peakDb, tsMs, lastNonSilentTsMs };
+        for (const listener of this.levelListeners) listener();
         break;
       }
       case "hotwords": {
         const { hotwords, background, appliesFromSegment } = message;
         this.update({ hotwords, background, appliesFromSegment });
+        break;
+      }
+      case "caption.style": {
+        const { fontSize, maxLines, maxChars, fontPreset } = message;
+        this.update({ captionStyle: { fontSize, maxLines, maxChars, fontPreset } });
         break;
       }
       case "warn":
@@ -324,6 +490,7 @@ export class SessionStore {
       const history = this.snapshot.segments
         .filter((segment) => !segment.active || segment.text.trim().length > 0)
         .map((segment) => segment.active ? { ...segment, active: false } : segment);
+      const resetLevel = { ...this.snapshot.level, lastNonSilentTsMs: null };
       this.update({
         ...patch,
         warnings: [], lastError: null,
@@ -331,8 +498,9 @@ export class SessionStore {
         segments: history,
         recordingStart: history.length,
         includePrevious: false,
-        level: { ...this.snapshot.level, lastNonSilentTsMs: null },
+        level: resetLevel,
       });
+      for (const listener of this.levelListeners) listener();
       return;
     }
     this.update({ ...patch, sessionState });
@@ -364,7 +532,13 @@ export class SessionStore {
         }
         this.update({ segments: segments.filter((_, position) => position !== index) });
       } else {
-        this.scheduleCheck(segmentId, true);
+        const usedLlm = this.scheduleLlmCheck(segmentId);
+        if (usedLlm) {
+          clearTimeout(this.proofTimer);
+          this.proofTimer = undefined;
+        } else {
+          this.scheduleCheck(segmentId, true);
+        }
         const { reason, durMs } = message;
         this.update({ segments: segments.map((segment, position) =>
           position === index ? { ...current, active: false, reason, durMs } : segment) });
@@ -393,4 +567,8 @@ export const sessionStore = new SessionStore(undefined,
 
 export function useSessionStore(store: SessionStore = sessionStore): SessionSnapshot {
   return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+}
+
+export function useSessionLevel(store: SessionStore = sessionStore): SessionSnapshot["level"] {
+  return useSyncExternalStore(store.subscribeLevel, store.getLevel, store.getLevel);
 }

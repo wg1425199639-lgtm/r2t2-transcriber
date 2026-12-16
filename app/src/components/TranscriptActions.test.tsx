@@ -36,3 +36,18 @@ it("shows the correction in place with a one-click path to the original", () => 
   rerender(<Segment segment={segment} hotwords={["新闻"]} />);
   expect(container.querySelector("p")?.textContent).toBe("新闻发步会开始了");
 });
+
+it("renders multi-character span edits and restores the full original phrase on click", () => {
+  const undo = vi.fn();
+  const segment = {
+    segmentId: 2,
+    startedAtMs: 0,
+    active: false,
+    text: "已经吃了三十六局了",
+    edits: [{ from: "三十六局", to: "36G", offset: 4 }],
+  };
+  const { container } = render(<Segment segment={segment} hotwords={[]} onUndo={undo} />);
+  expect(container.querySelector("p")?.textContent).toBe("已经吃了36G了");
+  fireEvent.click(screen.getByTitle("原文「三十六局」，点击还原"));
+  expect(undo).toHaveBeenCalledWith(segment, 4);
+});

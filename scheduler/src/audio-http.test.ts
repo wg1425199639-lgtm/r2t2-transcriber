@@ -129,6 +129,10 @@ describe("scheduler audio and caption HTTP", () => {
     expect(html).toContain("background: transparent");
     expect(html).not.toMatch(/https?:\/\//);
     expect(html).toContain("hotwords.get");
+    expect(html).toContain("caption.style");
+    expect(html).toContain("--caption-size");
+    expect(html).toContain("--caption-font");
+    expect(html).toContain("paint-order: stroke fill");
 
     const wrongPath = new WebSocket(`ws://127.0.0.1:${server.boundPort}/caption`);
     await expect(once(wrongPath, "open")).rejects.toThrow();

@@ -386,3 +386,109 @@ it("clears transient WS_ERROR after reconnecting and receiving hello.ok", () => 
   expect(store.getSnapshot().lastError).toBeNull();
   store.dispose();
 });
+
+it("sends sentence-end LLM checks with context, retroactively updates previous segment, supports multi-char undo, and falls back on error", () => {
+  vi.stubGlobal("localStorage", { getItem: () => null, setItem: vi.fn() });
+  const store = new SessionStore(client);
+  store.connect();
+  const ws = latestSocket();
+  ws.open();
+  const emit = (message: ServerMessage) => ws.receive(JSON.stringify(message));
+  emit({ type: "proof.status", status: "ready" });
+  emit({
+    type: "proof.llm.config",
+    enabled: true,
+    baseUrl: "http://127.0.0.1:1234/v1",
+    model: "qwen3-4b",
+    apiKey: "",
+    status: "ready",
+    activeModel: "qwen3-4b",
+  });
+  // Idle replayed segment must not trigger LLM check.
+  emit({ type: "segment.start", segmentId: 99, tsMs: 1 });
+  emit({ type: "transcript.delta", segmentId: 99, seq: 1, text: "历史回放", tsMs: 2 });
+  emit({ type: "segment.end", segmentId: 99, reason: "stop", durMs: 500 });
+  expect(ws.sent.some((msg: any) => msg.type === "proof.llm.check")).toBe(false);
+
+  emit({ type: "state", state: "starting", vad: "idle" });
+  emit({ type: "state", state: "running", vad: "speaking" });
+  emit({ type: "segment.start", segmentId: 1, tsMs: 100 });
+  emit({ type: "transcript.delta", segmentId: 1, seq: 1, text: "政策以及领导的人民不出错", tsMs: 110 });
+  emit({ type: "segment.end", segmentId: 1, reason: "pause", durMs: 900 });
+  const req1 = ws.sent.at(-1) as any;
+  expect(req1).toMatchObject({ type: "proof.llm.check", current: "政策以及领导的人民不出错", context: [] });
+  emit({ type: "proof.llm.result", requestId: req1.requestId, ok: true, currentEdits: [], previousEdits: [] });
+
+  emit({ type: "segment.start", segmentId: 2, tsMs: 200 });
+  emit({ type: "transcript.delta", segmentId: 2, seq: 1, text: "已经吃了三十六局了", tsMs: 210 });
+  emit({ type: "segment.end", segmentId: 2, reason: "pause", durMs: 900 });
+  const req2 = ws.sent.at(-1) as any;
+  expect(req2).toMatchObject({
+    type: "proof.llm.check",
+    previous: "政策以及领导的人民不出错",
+    current: "已经吃了三十六局了",
+  });
+  emit({
+    type: "proof.llm.result",
+    requestId: req2.requestId,
+    ok: true,
+    previousEdits: [{ offset: 8, from: "民", to: "名" }],
+    currentEdits: [{ offset: 4, from: "三十六局", to: "36G" }],
+  });
+
+  const exported = store.exportSegments();
+  expect(exported[0].text).toBe("政策以及领导的人名不出错");
+  expect(exported[1].text).toBe("已经吃了36G了");
+
+  // Undo multi-char edit restores original text.
+  const seg2 = store.getSnapshot().segments.at(-1)!;
+  store.undoEdit(seg2, 4);
+  expect(store.exportSegments()[1].text).toBe("已经吃了三十六局了");
+
+  // On LLM failure, falls back to built-in MacBERT final proof.check.
+  emit({ type: "segment.start", segmentId: 3, tsMs: 300 });
+  emit({ type: "transcript.delta", segmentId: 3, seq: 1, text: "新闻发步会开始了", tsMs: 310 });
+  emit({ type: "segment.end", segmentId: 3, reason: "pause", durMs: 900 });
+  const req3 = ws.sent.at(-1) as any;
+  expect(req3.type).toBe("proof.llm.check");
+  emit({ type: "proof.llm.result", requestId: req3.requestId, ok: false, currentEdits: [], previousEdits: [] });
+  expect(ws.sent.at(-1)).toMatchObject({ type: "proof.check", text: "新闻发步会开始了", final: true });
+
+  store.dispose();
+});
+
+it("updates and syncs OBS caption style over WebSocket", () => {
+  const store = new SessionStore(client);
+  store.connect();
+  const ws = latestSocket();
+  ws.open();
+  expect(store.getSnapshot().captionStyle).toEqual({ fontSize: 28, maxLines: 2, maxChars: 28, fontPreset: "heiti" });
+  store.setCaptionStyle({ fontSize: 48, maxLines: 3, maxChars: 36, fontPreset: "sarasa" });
+  expect(ws.sent.at(-1)).toEqual({ type: "caption.style.set", fontSize: 48, maxLines: 3, maxChars: 36, fontPreset: "sarasa" });
+  expect(store.getSnapshot().captionStyle).toEqual({ fontSize: 48, maxLines: 3, maxChars: 36, fontPreset: "sarasa" });
+  ws.receive(JSON.stringify({ type: "caption.style", fontSize: 56, maxLines: 2, maxChars: 32, fontPreset: "songti" }));
+  expect(store.getSnapshot().captionStyle).toEqual({ fontSize: 56, maxLines: 2, maxChars: 32, fontPreset: "songti" });
+  store.dispose();
+});
+
+it("isolates high-frequency audio level ticks from main store subscribers", () => {
+  const store = new SessionStore(client);
+  store.connect();
+  const ws = latestSocket();
+  ws.open();
+  const mainListener = vi.fn();
+  const levelListener = vi.fn();
+  const unsubMain = store.subscribe(mainListener);
+  const unsubLevel = store.subscribeLevel(levelListener);
+
+  ws.receive(JSON.stringify({ type: "level", rmsDb: -18, peakDb: -6, tsMs: 1000 }));
+  ws.receive(JSON.stringify({ type: "level", rmsDb: -14, peakDb: -4, tsMs: 1100 }));
+  expect(mainListener).not.toHaveBeenCalled();
+  expect(levelListener).toHaveBeenCalledTimes(2);
+  expect(store.getLevel()).toEqual({ rmsDb: -14, peakDb: -4, tsMs: 1100, lastNonSilentTsMs: 1100 });
+  expect(store.getSnapshot().level.rmsDb).toBe(-14);
+
+  unsubMain();
+  unsubLevel();
+  store.dispose();
+});

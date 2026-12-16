@@ -1,4 +1,7 @@
 import { ProofService } from "./proof-service.js";
+import { ProofLlmStore } from "./proof-llm-store.js";
+import { ProofLlmService, testLlmConnection } from "./proof-llm.js";
+import { CaptionStyleStore } from "./caption-style-store.js";
 import { recentRecordings, recoverRecording, type RecoveryStatus } from "./recovery.js";
 import { execFile, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -203,6 +206,8 @@ class Recording {
   private audioOnly = false;
   private audioIndexDirty = false;
   private audioIndexWrite?: Promise<void>;
+  private audioIndexTimer?: NodeJS.Timeout;
+  private recentContext = "";
   private readonly frameBytes: number;
   private readonly lagFrames: number;
   private vad?: SileroVad;
@@ -284,7 +289,7 @@ class Recording {
         this.active = undefined;
       }
       const cleanup = await Promise.allSettled([
-        this.flushAudioIndex(),
+        this.flushAudioIndex(true),
         this.pcm?.close(),
         this.logFailed ? this.log.close().catch(() => {}) : this.log.close(),
         this.vad?.dispose(),
@@ -310,11 +315,24 @@ class Recording {
     this.spool = new AudioSpool(this.pcm, this.frameBytes);
   }
 
-  private flushAudioIndex(): Promise<void> | undefined {
-    if (this.pcm && this.audioIndexDirty) {
+  private flushAudioIndex(immediate = false): Promise<void> | undefined {
+    if (immediate && this.audioIndexTimer) {
+      clearTimeout(this.audioIndexTimer);
+      this.audioIndexTimer = undefined;
+    }
+    if (!this.pcm || !this.audioIndexDirty) return this.audioIndexWrite;
+    if (immediate) {
       this.audioIndexWrite ??= this.writeAudioIndex().finally(() => {
         this.audioIndexWrite = undefined;
       });
+      return this.audioIndexWrite;
+    }
+    if (!this.audioIndexTimer && !this.audioIndexWrite) {
+      this.audioIndexTimer = setTimeout(() => {
+        this.audioIndexTimer = undefined;
+        void this.flushAudioIndex(true);
+      }, 2_000);
+      this.audioIndexTimer.unref();
     }
     return this.audioIndexWrite;
   }
@@ -604,7 +622,7 @@ class Recording {
     const offsetSec = startByte / (SAMPLE_RATE * SAMPLE_BYTES);
     if (this.active) throw new Error("An ASR segment is already open");
     this.openedSegmentId = action.segmentId;
-    const context = this.hotwords.toPromptContext();
+    const context = this.hotwords.toPromptContext(this.recentContext);
     let session: AsrSession;
     try {
       session = await this.adapter.openSession({ language: "Chinese", chunkMs: this.frameMs, context });
@@ -620,6 +638,7 @@ class Recording {
       if (this.active !== segment || segment.failed || !text) return;
       const tsMs = Date.now();
       this.ensureSegmentStart(segment, tsMs);
+      this.recentContext = (this.recentContext + text).slice(-160);
       this.record({ type: "transcript.delta", segmentId: segment.id, seq: segment.nextSeq++, text, tsMs });
     });
     session.onError((error) => this.abortSegment(segment, error));
@@ -732,6 +751,9 @@ class Recording {
 
 class Scheduler {
   private readonly proof = new ProofService(status => this.ws.broadcast({ type: "proof.status", status }));
+  private readonly proofLlmStore = new ProofLlmStore();
+  private readonly proofLlm: ProofLlmService;
+  private readonly captionStyleStore = new CaptionStyleStore();
   private readonly hotwords = new HotwordsStore();
   private readonly adapter: AsrAdapter;
   private readonly ws: SchedulerWsServer;
@@ -752,6 +774,10 @@ class Scheduler {
   constructor(private readonly options: CliOptions) {
     this.adapter = options.engine === "mock" ? new MockAsrAdapter() : new R2T2Adapter();
     this.ws = new SchedulerWsServer((ws, msg) => this.handle(ws, msg), options.port);
+    this.proofLlm = new ProofLlmService(this.proofLlmStore.get(), () => {
+      this.ws.broadcast(this.proofLlmConfigMessage());
+      this.syncProofProcess();
+    });
   }
 
   async start(): Promise<void> {
@@ -759,12 +785,22 @@ class Scheduler {
     process.on("SIGTERM", this.onSignal);
     const { background } = this.hotwords.load();
     if (this.options.hotwords) this.hotwords.set({ hotwords: this.options.hotwords, background });
+    try {
+      this.proofLlm.updateConfig(this.proofLlmStore.load());
+    } catch (error) {
+      console.error("[scheduler] failed to load proof-llm config:", error);
+    }
+    try {
+      this.captionStyleStore.load();
+    } catch (error) {
+      console.error("[scheduler] failed to load caption-style config:", error);
+    }
     await this.ws.start();
     if (this.shutdownSignal.signal.aborted) return;
     console.error(`[scheduler] listening on port ${this.options.port}`);
     if (!this.options.exitOnEof) {
       this.warmUp();
-      this.proof.start();
+      this.syncProofProcess();
     }
     if (this.options.file) {
       const task = this.startRecording({ kind: "file", path: this.options.file, fast: this.options.fast }, SHORT_FRAME_MS);
@@ -772,6 +808,18 @@ class Scheduler {
         await task;
         await this.shutdown();
       }
+    }
+  }
+
+  private syncProofProcess(): void {
+    if (this.options.exitOnEof || this.shutdownSignal.signal.aborted) return;
+    const llm = this.proofLlm.getState();
+    if (llm.config.enabled && llm.status !== "error") {
+      if (this.proof.status === "loading" || this.proof.status === "ready") {
+        this.proof.close(true);
+      }
+    } else if (this.proof.status === "missing") {
+      this.proof.start();
     }
   }
 
@@ -838,6 +886,7 @@ class Scheduler {
     try {
       this.shutdownSignal.abort();
       this.proof.close();
+      this.proofLlm.close();
       this.recovery?.controller.abort();
       await this.recovery?.task;
       await this.stopRecording(true);
@@ -864,6 +913,53 @@ class Scheduler {
           done: edits => this.ws.send(ws, { type: "proof.result", requestId: message.requestId, edits }),
         });
         break;
+      case "proof.llm.get":
+        this.ws.send(ws, this.proofLlmConfigMessage());
+        break;
+      case "proof.llm.set": {
+        const saved = this.proofLlmStore.set({
+          enabled: message.enabled,
+          baseUrl: message.baseUrl,
+          model: message.model,
+          apiKey: message.apiKey,
+        });
+        this.proofLlm.updateConfig(saved);
+        break;
+      }
+      case "proof.llm.test": {
+        const result = await testLlmConnection({
+          baseUrl: message.baseUrl,
+          model: message.model,
+          apiKey: message.apiKey,
+        });
+        this.ws.send(ws, {
+          type: "proof.llm.test.result",
+          ok: result.ok,
+          models: result.models,
+          ...(result.activeModel ? { activeModel: result.activeModel } : {}),
+          message: result.message,
+        });
+        break;
+      }
+      case "proof.llm.check": {
+        const hw = this.hotwords.get();
+        this.proofLlm.submit({
+          context: message.context,
+          previous: message.previous,
+          current: message.current,
+          hotwords: hw.hotwords,
+          background: hw.background,
+          done: (result) => this.ws.send(ws, {
+            type: "proof.llm.result",
+            requestId: message.requestId,
+            ok: result.ok,
+            currentEdits: result.currentEdits,
+            previousEdits: result.previousEdits,
+            ...(result.detail ? { detail: result.detail } : {}),
+          }),
+        });
+        break;
+      }
       case "hello":
         this.ws.send(ws, {
           type: "hello.ok",
@@ -876,6 +972,8 @@ class Scheduler {
         });
         this.ws.send(ws, this.state);
         this.ws.send(ws, { type: "proof.status", status: this.proof.status });
+        this.ws.send(ws, this.proofLlmConfigMessage());
+        this.ws.send(ws, { type: "caption.style", ...this.captionStyleStore.get() });
         this.ws.send(ws, { type: "warmup", ready: this.warmedUp });
         this.ws.send(ws, this.hotwordsMessage());
         if (this.recoveryStatus) this.ws.send(ws, this.recoveryStatus);
@@ -932,6 +1030,16 @@ class Scheduler {
       case "hotwords.get":
         this.ws.send(ws, this.hotwordsMessage());
         break;
+      case "caption.style.set": {
+        const saved = this.captionStyleStore.set({
+          fontSize: message.fontSize,
+          maxLines: message.maxLines,
+          maxChars: message.maxChars,
+          fontPreset: message.fontPreset,
+        });
+        this.ws.broadcast({ type: "caption.style", ...saved });
+        break;
+      }
       case "hotwords.set":
         this.hotwords.set({ hotwords: message.hotwords, background: message.background });
         this.ws.broadcast(this.hotwordsMessage());
@@ -988,6 +1096,17 @@ class Scheduler {
     if (!parsed.success || parsed.data.type !== "devices") throw new Error("Invalid capture device list");
     this.builtIn = parsed.data.devices.find((device) => device.builtIn && device.kind === "input")?.id;
     return parsed.data;
+  }
+
+  private proofLlmConfigMessage(): Extract<ServerMessage, { type: "proof.llm.config" }> {
+    const state = this.proofLlm.getState();
+    return {
+      type: "proof.llm.config",
+      ...state.config,
+      status: state.status,
+      ...(state.activeModel ? { activeModel: state.activeModel } : {}),
+      ...(state.detail ? { detail: state.detail } : {}),
+    };
   }
 
   private hotwordsMessage(): ServerMessage {

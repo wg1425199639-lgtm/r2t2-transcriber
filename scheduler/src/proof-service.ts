@@ -18,7 +18,7 @@ export class ProofService {
   constructor(private readonly notify: (status: ProofStatus) => void) {}
 
   start(dir = process.env.PROOF_DIR || join(dirname(VAD_MODEL_PATH), "proof")): void {
-    if (!existsSync(join(dir, "model.onnx"))) return;
+    if (this.child || !existsSync(join(dir, "model.onnx"))) return;
     this.status = "loading";
     this.notify(this.status);
     try {
@@ -64,11 +64,13 @@ export class ProofService {
     this.notify(this.status);
   };
 
-  close(): void {
+  close(notify = false): void {
     clearTimeout(this.timer);
+    const wasActive = this.status !== "missing";
     this.status = "missing";
     this.current = this.pending = undefined;
     this.child?.kill();
     this.child = undefined;
+    if (notify && wasActive) this.notify(this.status);
   }
 }

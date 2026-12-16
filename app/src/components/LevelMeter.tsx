@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useSessionLevel } from "../store/session";
 import type { SessionSnapshot } from "../store/session";
 
 const BAR_COUNT = 12;
@@ -9,13 +10,15 @@ const DECAY_MS = 300;
 const SILENCE_MS = 3000;
 
 interface LevelMeterProps {
-  level: SessionSnapshot["level"];
+  level?: SessionSnapshot["level"];
   connectionStatus: SessionSnapshot["connectionStatus"];
   sessionState: SessionSnapshot["sessionState"];
   startedAtMs: number | null;
 }
 
-export function LevelMeter({ level, connectionStatus, sessionState, startedAtMs }: LevelMeterProps) {
+export function LevelMeter({ level: levelProp, connectionStatus, sessionState, startedAtMs }: LevelMeterProps) {
+  const storeLevel = useSessionLevel();
+  const level = levelProp ?? storeLevel;
   const recording = sessionState === "running";
   const interrupted = sessionState !== "idle" &&
     (connectionStatus === "reconnecting" || connectionStatus === "disconnected");
@@ -29,12 +32,21 @@ export function LevelMeter({ level, connectionStatus, sessionState, startedAtMs 
 
   const smoothedDb = useRef(MIN_DB);
   const previousFrame = useRef<number | null>(null);
+  const lastBars = useRef(0);
+  const lastAboveWarning = useRef(false);
   const [bars, setBars] = useState(0);
   const [aboveWarning, setAboveWarning] = useState(false);
   const [silentSince, setSilentSince] = useState<number | null>(null);
   const silent = silenceSince !== null && silenceSince === silentSince;
 
   useEffect(() => {
+    if (smoothedDb.current === target) {
+      const count = Math.ceil((target - MIN_DB) / -MIN_DB * BAR_COUNT);
+      const warn = target > WARNING_DB;
+      if (lastBars.current !== count) { lastBars.current = count; setBars(count); }
+      if (lastAboveWarning.current !== warn) { lastAboveWarning.current = warn; setAboveWarning(warn); }
+      return;
+    }
     let frame = requestAnimationFrame(function animate(now) {
       const elapsed = now - (previousFrame.current ?? now);
       previousFrame.current = now;
@@ -44,8 +56,9 @@ export function LevelMeter({ level, connectionStatus, sessionState, startedAtMs 
       if (smoothedDb.current - target < 0.1) smoothedDb.current = target;
 
       const count = Math.ceil((smoothedDb.current - MIN_DB) / -MIN_DB * BAR_COUNT);
-      setBars(count);
-      setAboveWarning(smoothedDb.current > WARNING_DB);
+      const warn = smoothedDb.current > WARNING_DB;
+      if (lastBars.current !== count) { lastBars.current = count; setBars(count); }
+      if (lastAboveWarning.current !== warn) { lastAboveWarning.current = warn; setAboveWarning(warn); }
       if (smoothedDb.current !== target) {
         frame = requestAnimationFrame(animate);
       } else {

@@ -2,7 +2,8 @@
 @import "./tokens.css";
 
 @theme inline {
-  --font-sans: "PingFang SC", -apple-system, "SF Pro Text", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-sans: "PingFang SC", "Hiragino Sans GB", "Sarasa UI SC", -apple-system, "SF Pro Text", "Microsoft YaHei", sans-serif;
+  --font-reading: "Sarasa UI SC", "Hiragino Sans GB", "PingFang SC", -apple-system, "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
   --font-mono: "SF Mono", ui-monospace;
   --color-surface: var(--bg);
   --color-elevated: var(--bg-elevated);
@@ -19,6 +20,8 @@
     line-break: strict;
     word-break: normal;
     hanging-punctuation: allow-end;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
   }
 
   html[data-overlay="true"],

@@ -48,29 +48,47 @@ export async function loadProofModel(dir: string) {
     const tokens = [101, ...text.split("").map(c => ids.get(c.toLowerCase()) ?? 100), 102];
     const n = tokens.length;
     const tensor = (data: BigInt64Array) => new Tensor("int64", data, [1, n]);
-    const { logits } = await session.run({
-      input_ids: tensor(BigInt64Array.from(tokens, BigInt)),
-      attention_mask: tensor(new BigInt64Array(n).fill(1n)), token_type_ids: tensor(new BigInt64Array(n)),
-    });
+    const inputIds = tensor(BigInt64Array.from(tokens, BigInt));
+    const attentionMask = tensor(new BigInt64Array(n).fill(1n));
+    const tokenTypeIds = tensor(new BigInt64Array(n));
+    let logits: Tensor | undefined;
     try {
+      ({ logits } = await session.run({
+        input_ids: inputIds,
+        attention_mask: attentionMask,
+        token_type_ids: tokenTypeIds,
+      }));
       if (!logits || !(logits.data instanceof Float32Array) || logits.data.length !== n*vocab.length)
         throw new Error("Wrong proof model output");
       const edits: Edit[] = [];
       for (let i = 0; i < text.length; i++) {
-        if (!han.test(text[i]!) || (!final && i >= text.length-2 && !/[。！？；]/.test(text.slice(i+1)))) continue;
+        const from = text[i]!;
+        if (!han.test(from) || sensitive.test(from) || (!final && i >= text.length-2 && !/[。！？；]/.test(text.slice(i+1)))) continue;
         const row = logits.data.subarray((i+1)*vocab.length, (i+2)*vocab.length);
         const src = tokens[i+1]!;
         let top = src;
-        for (let k = 0; k < row.length; k++) if (row[k]! > row[top]!) top = k;
-        if (top === src || !han.test(vocab[top]!)) continue;
+        let topVal = row[src]!;
+        for (let k = 0; k < row.length; k++) {
+          const val = row[k]!;
+          if (val > topVal) { topVal = val; top = k; }
+        }
+        if (top === src) continue;
+        const to = vocab[top]!;
+        if (!han.test(to) || sensitive.test(to)) continue;
+        const before = sounds[src]!;
+        const after = sounds[top]!;
+        if (!before.some(a => a && after.some(b => b && (a === b || fuzzy(a, b))))) continue;
         let sum = 0;
-        for (const v of row) sum += Math.exp(v - row[top]!);
-        if (allowed(text, i, vocab[top]!, 1/sum, sounds[src]!, sounds[top]!, protectedWords))
-          edits.push({ offset: i, from: text[i]!, to: vocab[top]! });
+        for (let k = 0; k < row.length; k++) sum += Math.exp(row[k]! - topVal);
+        if (allowed(text, i, to, 1/sum, before, after, protectedWords))
+          edits.push({ offset: i, from, to });
       }
       return edits;
     } finally {
       logits?.dispose();
+      inputIds.dispose();
+      attentionMask.dispose();
+      tokenTypeIds.dispose();
     }
   };
 }

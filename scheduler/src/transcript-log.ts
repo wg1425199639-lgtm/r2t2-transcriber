@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { appendFile, lstat, mkdir, open, opendir } from "node:fs/promises";
+import { lstat, mkdir, open, opendir, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { DATA_DIR } from "./config.js";
 import { serverMessageSchema, type ServerMessage } from "./protocol.js";
@@ -79,8 +79,10 @@ export async function loadLatestSessionRecords(
 
 export class TranscriptLog {
   private readonly path: string;
-  private tail = Promise.resolve();
-  private directoryReady = false;
+  private handle?: FileHandle;
+  private pendingLines: string[] = [];
+  private flushing?: Promise<void>;
+  private lastError?: unknown;
   private closed = false;
 
   constructor(sessionId: string, private readonly directory = join(DATA_DIR, "sessions")) {
@@ -94,26 +96,56 @@ export class TranscriptLog {
     if (this.closed) {
       return Promise.reject(new Error("Transcript log is closed"));
     }
+    if (this.lastError !== undefined) {
+      return Promise.reject(this.lastError);
+    }
 
-    const line = JSON.stringify(record) + "\n";
-    this.tail = this.tail.then(async () => {
-      if (!this.directoryReady) {
-        await mkdir(this.directory, { recursive: true });
-        this.directoryReady = true;
-      }
-      await appendFile(this.path, line, "utf8");
-    });
-    // Keep failures observable through append, flush, and close.
-    void this.tail.catch(() => {});
-    return this.tail;
+    this.pendingLines.push(JSON.stringify(record) + "\n");
+    const task = this.scheduleDrain();
+    void task.catch(() => {});
+    return task;
   }
 
   flush(): Promise<void> {
-    return this.tail;
+    if (this.lastError !== undefined) return Promise.reject(this.lastError);
+    return this.flushing ?? Promise.resolve();
   }
 
-  close(): Promise<void> {
+  async close(): Promise<void> {
     this.closed = true;
-    return this.flush();
+    try {
+      await this.flush();
+    } finally {
+      const handle = this.handle;
+      this.handle = undefined;
+      if (handle) await handle.close();
+    }
+  }
+
+  private scheduleDrain(): Promise<void> {
+    if (!this.flushing) {
+      this.flushing = this.drainQueue().finally(() => {
+        this.flushing = undefined;
+      });
+    }
+    return this.flushing;
+  }
+
+  private async drainQueue(): Promise<void> {
+    try {
+      while (this.pendingLines.length > 0) {
+        if (!this.handle) {
+          await mkdir(this.directory, { recursive: true });
+          this.handle = await open(this.path, "a", 0o600);
+        }
+        const batch = this.pendingLines.join("");
+        this.pendingLines = [];
+        await this.handle.write(batch, null, "utf8");
+      }
+    } catch (error) {
+      this.lastError = error;
+      this.pendingLines = [];
+      throw error;
+    }
   }
 }

@@ -51,8 +51,8 @@ export function Transcript({ segments, recording, fontSize = 20, renderSegment }
       <div ref={scrollRef} tabIndex={0} className="@container min-h-0 flex-1 overflow-y-auto [overflow-anchor:auto]">
         <div
           lang="zh"
-          style={{ fontSize }}
-          className="grid justify-center grid-cols-[4.5rem_minmax(0,42em)] @[60rem]:grid-cols-[4.5rem_minmax(0,42em)_4.5rem] gap-y-[1.25em] px-6 pt-8 pb-24 text-left font-sans leading-[1.75] font-normal tracking-[0.01em] [line-break:strict] [word-break:normal]"
+          style={{ fontSize, fontFamily: "var(--font-reading)" }}
+          className="grid justify-center grid-cols-[4.5rem_minmax(0,42em)] @[60rem]:grid-cols-[4.5rem_minmax(0,42em)_4.5rem] gap-y-[1.3em] px-6 pt-8 pb-24 text-left leading-[1.85] font-normal tracking-[0.025em] [line-break:strict] [word-break:normal]"
         >
           {paragraphs.length === 0 ? (
             <p className="col-start-2 text-[var(--text-3)]">{recording ? "等待新的语音…" : "选择音源并点击开始"}</p>

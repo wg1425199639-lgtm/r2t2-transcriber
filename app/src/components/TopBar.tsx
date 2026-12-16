@@ -29,7 +29,7 @@ export function TopBar({
   onToggleOverlay,
   onToggleOverlayClickThrough,
 }: TopBarProps) {
-  const { connectionStatus, devices, level, sessionState, warnings, lastError, warmedUp, recovery } = useSessionStore();
+  const { connectionStatus, devices, sessionState, warnings, lastError, warmedUp, recovery } = useSessionStore();
   const [source, setSource] = useState<SourceSelection>({ source: "system" });
   const [channel, setChannel] = useState(0);
   const [fallback, setFallback] = useState(true);
@@ -146,7 +146,6 @@ export function TopBar({
         </label>
       )}
       <LevelMeter
-        level={level}
         connectionStatus={connectionStatus}
         sessionState={sessionState}
         startedAtMs={startedAtMs}

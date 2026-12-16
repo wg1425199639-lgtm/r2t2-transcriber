@@ -1,3 +1,5 @@
+import { ObsCaptionPanel } from "./ObsCaptionPanel";
+import { ProofLlmPanel } from "./ProofLlmPanel";
 import { RecoveryPanel } from "./RecoveryPanel";
 import { version } from "../../package.json";
 import { sessionStore, useSessionStore } from "../store/session";
@@ -21,6 +23,8 @@ export function Sidebar(props: ExportPanelProps) {
           onSave={sessionStore.setHotwords}
         />
       </div>
+      <ObsCaptionPanel />
+      <ProofLlmPanel />
       <RecoveryPanel />
       <ExportPanel {...props} />
     </aside>

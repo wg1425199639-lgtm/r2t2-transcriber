@@ -4,23 +4,33 @@ import { useRef } from "react";
 import { Button } from "./ui/button";
 
 export function TranscriptActions({ disabled, onClear }: { disabled: boolean; onClear: () => void }) {
-  const { proofStatus, proofEnabled, segments } = useSessionStore();
+  const { proofStatus, proofEnabled, proofLlm, segments } = useSessionStore();
   const hasEdits = segments.some(s => s.edits?.some(e => !e.undone));
+  const llmEnabled = !!proofLlm?.enabled;
+  const proofAvailable = proofStatus === "ready" || llmEnabled || hasEdits;
   const confirm = useRef<HTMLDialogElement>(null);
   return (
     <div className="flex shrink-0 items-center justify-between border-b border-divider px-5 py-1.5 text-xs text-muted-foreground">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
         <span>转写记录</span>
-        {(proofStatus === "ready" || hasEdits) && (
+        {proofAvailable && (
           <label className="flex cursor-pointer items-center gap-1.5 text-foreground"
-            title="离线检查新转写。关闭可查看、复制和导出原文，原声和日志始终保留。">
+            title="检查新转写；开启小模型校对后在每句结束时结合上下文纠错。关闭可查看、复制和导出原文，原声和日志始终保留。">
             <input type="checkbox" className="accent-[var(--accent)]" checked={!!proofEnabled}
               onChange={event => sessionStore.setProofEnabled(event.target.checked)} />
             实时校对
           </label>
         )}
-        {proofStatus === "loading" && <span>校对加载中…</span>}
-        {(proofStatus === "failed" || proofStatus === "missing") && <span>校对不可用</span>}
+        {proofEnabled && llmEnabled && (
+          <span className={proofLlm?.status === "error" ? "text-[var(--danger)]" : "text-primary"}
+            title={proofLlm?.detail || (proofLlm?.activeModel ? `当前小模型：${proofLlm.activeModel}` : "小模型句末校对已开启")}>
+            {proofLlm?.status === "error"
+              ? (proofStatus === "ready" ? "小模型未连（已回落）" : "小模型连接异常")
+              : (proofLlm?.activeModel ? `小模型 · ${proofLlm.activeModel}` : "小模型已启用")}
+          </span>
+        )}
+        {!llmEnabled && proofStatus === "loading" && <span>校对加载中…</span>}
+        {!llmEnabled && !hasEdits && (proofStatus === "failed" || proofStatus === "missing") && <span>校对不可用</span>}
         {proofEnabled && hasEdits && <span>点下划线字还原</span>}
       </div>
       <Button variant="ghost" size="sm" disabled={disabled} aria-haspopup="dialog"

@@ -29,12 +29,45 @@ const device = z.object({
   builtIn: z.boolean().optional(),
   channels: z.number().int().nonnegative().optional(),
 }).strict();
+const proofEdit = z.object({
+  offset: nonNegativeInteger,
+  from: z.string().min(1).max(32),
+  to: z.string().min(1).max(32),
+}).strict();
+const proofLlmFields = {
+  enabled: z.boolean(),
+  baseUrl: z.string().max(300),
+  model: z.string().max(200),
+  apiKey: z.string().max(300),
+};
+const proofLlmStatus = z.enum(["disabled", "ready", "error"]);
+const captionStyleFields = {
+  fontSize: z.number().int().min(16).max(96),
+  maxLines: z.number().int().min(1).max(4),
+  maxChars: z.number().int().min(12).max(80),
+  fontPreset: z.enum(["heiti", "pingfang", "sarasa", "songti"]),
+};
 
 export const clientMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("proof.check"), requestId: nonNegativeInteger, text: z.string().max(80), final: z.boolean(),
   }).strict(),
-  z.object({ type: z.literal("hello"), v: version }).strict(),
+  z.object({ type: z.literal("proof.llm.get") }).strict(),
+  z.object({ type: z.literal("proof.llm.set"), ...proofLlmFields }).strict(),
+  z.object({
+    type: z.literal("proof.llm.test"),
+    baseUrl: z.string().max(300),
+    model: z.string().max(200),
+    apiKey: z.string().max(300),
+  }).strict(),
+  z.object({
+    type: z.literal("proof.llm.check"),
+    requestId: nonNegativeInteger,
+    context: z.array(z.string().max(400)).max(2),
+    previous: z.string().max(400).optional(),
+    current: z.string().min(1).max(400),
+  }).strict(),
+  z.object({ type: z.literal("hello"), v: version, role: z.enum(["app", "caption"]).optional() }).strict(),
   z.object({ type: z.literal("recovery.list") }).strict(),
   z.object({ type: z.literal("recovery.start"), id: z.string().uuid() }).strict(),
   z.object({ type: z.literal("recovery.cancel") }).strict(),
@@ -50,6 +83,7 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("session.stop") }).strict(),
   z.object({ type: z.literal("hotwords.set"), ...hotwordsFields }).strict(),
   z.object({ type: z.literal("hotwords.get") }).strict(),
+  z.object({ type: z.literal("caption.style.set"), ...captionStyleFields }).strict(),
   z.object({
     type: z.literal("export.request"),
     format: z.enum(["md", "txt"]),
@@ -75,8 +109,29 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("proof.status"), status: z.enum(["missing", "loading", "ready", "failed"]) }).strict(),
   z.object({
     type: z.literal("proof.result"), requestId: nonNegativeInteger,
-    edits: z.array(z.object({ offset: nonNegativeInteger, from: z.string().regex(/^[一-鿿]$/),
-      to: z.string().regex(/^[一-鿿]$/) }).strict()).max(80),
+    edits: z.array(proofEdit).max(80),
+  }).strict(),
+  z.object({
+    type: z.literal("proof.llm.config"),
+    ...proofLlmFields,
+    status: proofLlmStatus,
+    activeModel: z.string().optional(),
+    detail: z.string().optional(),
+  }).strict(),
+  z.object({
+    type: z.literal("proof.llm.test.result"),
+    ok: z.boolean(),
+    models: z.array(z.string()),
+    activeModel: z.string().optional(),
+    message: z.string(),
+  }).strict(),
+  z.object({
+    type: z.literal("proof.llm.result"),
+    requestId: nonNegativeInteger,
+    ok: z.boolean(),
+    currentEdits: z.array(proofEdit).max(40),
+    previousEdits: z.array(proofEdit).max(40),
+    detail: z.string().optional(),
   }).strict(),
   z.object({ type: z.literal("warmup"), ready: z.boolean() }).strict(),
   z.object({ type: z.literal("state"), state: sessionState, vad: vadState }).strict(),
@@ -110,6 +165,7 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
     ...hotwordsFields,
     appliesFromSegment: nonNegativeInteger,
   }).strict(),
+  z.object({ type: z.literal("caption.style"), ...captionStyleFields }).strict(),
   z.object({ type: z.literal("export.ready"), path: z.string() }).strict(),
   z.object({ type: z.literal("warn"), ...diagnosticFields }).strict(),
   z.object({ type: z.literal("error"), ...diagnosticFields }).strict(),
