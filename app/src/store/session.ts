@@ -62,11 +62,12 @@ export class SessionStore {
     warnings: [],
     lastError: null,
   };
+  private lastTextAt = 0;
   private readonly listeners = new Set<() => void>();
   private readonly segmentProgress = new Map<number, SegmentProgress>();
   private readonly unsubscribeClient: Array<() => void>;
 
-  constructor(private readonly client = new SchedulerWsClient()) {
+  constructor(private readonly client = new SchedulerWsClient(), private readonly clearKey?: string) {
     this.snapshot.connectionStatus = client.connectionStatus;
     this.unsubscribeClient = [
       client.onStatusChange((connectionStatus) => this.update({ connectionStatus })),
@@ -123,6 +124,10 @@ export class SessionStore {
   };
 
   clearTranscript = (): void => {
+    // Remember only a timestamp, never a copy of the transcript.
+    if (this.clearKey && this.lastTextAt) {
+      try { localStorage.setItem(this.clearKey, String(this.lastTextAt)); } catch { /* In-memory clear still works. */ }
+    }
     for (const progress of this.segmentProgress.values()) progress.index = undefined;
     this.update({ segments: [], recordingStart: 0, includePrevious: false });
   };
@@ -221,6 +226,12 @@ export class SessionStore {
   }
 
   private mergeSegment(message: Message<"segment.start" | "transcript.delta" | "segment.end">): void {
+    if (message.type !== "segment.end" && this.snapshot.sessionState === "idle" && this.clearKey) {
+      try {
+        if (message.tsMs <= Number(localStorage.getItem(this.clearKey) ?? -1)) return;
+      } catch { /* Storage may be disabled. */ }
+    }
+    if (message.type === "transcript.delta") this.lastTextAt = message.tsMs;
     const { segmentId } = message;
     const progress = this.segmentProgress.get(segmentId) ?? { lastSeq: -1, ended: false };
     if (progress.ended) return;
@@ -261,7 +272,9 @@ export class SessionStore {
   }
 }
 
-export const sessionStore = new SessionStore();
+export const sessionStore = new SessionStore(undefined,
+  typeof window !== "undefined" && new URLSearchParams(window.location.search).get("view") !== "overlay"
+    ? "r2t2.clearedThrough" : undefined);
 
 export function useSessionStore(store: SessionStore = sessionStore): SessionSnapshot {
   return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);

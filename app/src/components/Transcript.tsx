@@ -5,6 +5,7 @@ import type { TranscriptSegment } from "../store/session";
 import { JumpToLatest } from "./JumpToLatest";
 
 interface TranscriptProps {
+  recording?: boolean;
   segments: readonly TranscriptSegment[];
   fontSize?: 18 | 20 | 22 | 24;
   renderSegment?: (segment: TranscriptSegment) => ReactNode;
@@ -38,7 +39,7 @@ const TranscriptParagraph = memo(function TranscriptParagraph({
   return renderSegment ? renderSegment(segment) : <DefaultSegment {...segment} />;
 });
 
-export function Transcript({ segments, fontSize = 20, renderSegment }: TranscriptProps) {
+export function Transcript({ segments, recording, fontSize = 20, renderSegment }: TranscriptProps) {
   const paragraphs = useMemo(() => segments.filter((segment) => segment.text.trim()), [segments]);
   const { scrollRef, isSticking, unreadCount, jumpToLatest } = useStickyScroll(
     paragraphs.length,
@@ -54,7 +55,7 @@ export function Transcript({ segments, fontSize = 20, renderSegment }: Transcrip
           className="grid justify-center grid-cols-[4.5rem_minmax(0,42em)] @[60rem]:grid-cols-[4.5rem_minmax(0,42em)_4.5rem] gap-y-[1.25em] px-6 pt-8 pb-24 text-left font-sans leading-[1.75] font-normal tracking-[0.01em] [line-break:strict] [word-break:normal]"
         >
           {paragraphs.length === 0 ? (
-            <p className="col-start-2 text-[var(--text-3)]">选择音源并点击开始</p>
+            <p className="col-start-2 text-[var(--text-3)]">{recording ? "等待新的语音…" : "选择音源并点击开始"}</p>
           ) : paragraphs.map((segment) => (
             <TranscriptParagraph
               key={`${segment.segmentId}:${segment.startedAtMs}`}

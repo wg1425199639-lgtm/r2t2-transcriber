@@ -1,3 +1,4 @@
+import { TranscriptActions } from "./components/TranscriptActions";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { formatTimestamp, Segment } from "./components/Segment";
@@ -239,7 +240,16 @@ export function App() {
           onToggleOverlay={toggleOverlay}
           onToggleOverlayClickThrough={toggleOverlayClickThrough}
         />
-        <MemoTranscript segments={segments} fontSize={FONT_SIZES[fontIndex]} renderSegment={renderSegment} />
+        <TranscriptActions disabled={exporting || !segments.some(s => s.text.trim())} onClear={() => {
+          stopPreview();
+          sessionStore.clearTranscript();
+          window.clearTimeout(copyTimer.current);
+          setCopyFailed(false);
+          setCopied(false);
+          setExportNotice("");
+          setLastExportPath(undefined);
+        }} />
+        <MemoTranscript recording={sessionState === "running" || sessionState === "starting"} segments={segments} fontSize={FONT_SIZES[fontIndex]} renderSegment={renderSegment} />
         {overlayNotice && <p role="status" className="px-6 py-2 text-sm text-[var(--text-2)]">{overlayNotice}</p>}
         {previewError && <p role="status" className="px-6 py-2 text-sm text-[var(--text-2)]">{previewError}</p>}
         {copyFailed && <p role="status" className="px-6 py-2 text-sm text-[var(--text-2)]">复制失败，请重试。</p>}

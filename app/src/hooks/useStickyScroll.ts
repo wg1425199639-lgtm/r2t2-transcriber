@@ -76,6 +76,7 @@ export function useStickyScroll(paragraphCount: number, latestText: string) {
     previousContent.current = { paragraphCount, latestText };
 
     const el = scrollRef.current;
+    if (!paragraphCount && previous.paragraphCount) resumeSticking();
     if (sticking.current && el) {
       smoothScroll.current = false;
       el.scrollTop = el.scrollHeight;
@@ -86,7 +87,7 @@ export function useStickyScroll(paragraphCount: number, latestText: string) {
       const updates = added || Number(latestText !== previous.latestText);
       if (updates) setUnreadCount((count) => count + updates);
     }
-  }, [paragraphCount, latestText]);
+  }, [paragraphCount, latestText, resumeSticking]);
 
   return { scrollRef, isSticking, unreadCount, jumpToLatest };
 }

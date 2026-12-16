@@ -295,3 +295,26 @@ it("sends recovery controls and keeps the live draft separate", () => {
   expect(store.getSnapshot().segments[0]?.text).toBe("现场原稿");
   store.dispose();
 });
+
+it("keeps cleared rows out of automatic restore and accepts new text", () => {
+  const storage = new Map<string, string>();
+  vi.stubGlobal("localStorage", { getItem: (key: string) => storage.get(key), setItem: (key: string, value: string) => storage.set(key, value) });
+  const previous = { type: "transcript.delta", segmentId: 1, tsMs: 1200, seq: 1, text: "旧内容" };
+  const store = new SessionStore(client, "clear-test");
+  store.connect();
+  latestSocket().open();
+  latestSocket().receive(JSON.stringify(previous));
+  store.toggleLatestBookmark();
+  store.clearTranscript();
+  expect(store.exportSegments()).toHaveLength(0);
+  expect(storage.get("clear-test")).toBe("1200");
+  store.dispose();
+  const restored = new SessionStore(client, "clear-test");
+  restored.connect();
+  latestSocket().open();
+  latestSocket().receive(JSON.stringify(previous));
+  expect(restored.getSnapshot().segments).toHaveLength(0);
+  latestSocket().receive(JSON.stringify({ ...previous, seq: 2, tsMs: 1300, text: "新内容" }));
+  expect(restored.exportSegments().map(s => s.text)).toEqual(["新内容"]);
+  restored.dispose();
+});
