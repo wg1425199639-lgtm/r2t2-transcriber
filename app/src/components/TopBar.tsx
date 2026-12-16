@@ -48,14 +48,14 @@ export function TopBar({
   const lockTitle = overlayClickThrough ? "鼠标穿透已锁定，点击解锁拖拽" : "字幕可拖拽，点击锁定鼠标穿透";
 
   useEffect(() => {
-    if (captureActive) {
+    if (recording || stopping) {
       const now = Date.now();
       setStartedAtMs((startedAt) => startedAt ?? now);
     } else {
       setStartedAtMs(null);
       setElapsedSeconds(0);
     }
-  }, [captureActive]);
+  }, [recording, stopping]);
 
   useEffect(() => {
     if (!stoppingAction || startedAtMs === null) return;
@@ -113,7 +113,7 @@ export function TopBar({
         </select>
       )}
       {canFallback && <label className="text-xs shrink-0"><input type="checkbox" checked={fallback} disabled={captureActive}
-        onChange={e => setFallback(e.target.checked)} /> 断连转内置麦</label>}
+        onChange={e => setFallback(e.target.checked)} /> 故障转内置麦</label>}
       <LevelMeter
         level={level}
         connectionStatus={connectionStatus}
@@ -151,7 +151,8 @@ export function TopBar({
           </Button>
         )}
       </div>
-      {stoppingAction && (
+      {sessionState === "starting" && <span role="status" className="text-xs text-[var(--warn)]">等待音频输入</span>}
+      {(recording || stopping) && (
         <div aria-label="录制时长" className="flex shrink-0 items-center gap-2 whitespace-nowrap font-mono text-sm tabular-nums text-[var(--text-2)]">
           <span aria-hidden="true" className="size-2 rounded-full bg-[var(--danger)]" />
           {formatElapsed(elapsedSeconds)}

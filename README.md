@@ -6,7 +6,7 @@
 
 - **全离线转写**。模型下载完成后，音频采集、推理、记录和导出均在本机完成。
 - **独立录音与实时转写**。桌面端按 160 ms 采集，模型默认按 320 ms 推理。先写入本地 PCM，转写积压时从录音追赶。两项参数都不代表出字延迟。
-- **采集卡输入**。接好设备后刷新音源，选择 macOS 识别的音频设备。默认混合 1、2 路，也可单选一路。断连转内置麦可关闭，切换可能有空档。没有独立音频输入的纯视频设备无法直接采集。
+- **采集卡输入**。接好设备后刷新音源，选择 macOS 识别的音频设备。默认混合 1、2 路，也可单选一路。勾选「故障转内置麦」时，外部输入启动失败或断连后会尝试使用内置麦克风，切换可能有空档。没有独立音频输入的纯视频设备无法直接采集。
 - **离线补转**。停止录音后，在主界面侧栏展开「会后补转」，按保存时间和时长选择录音。保留原件，在应用数据目录的「补转」下生成独立文本和分段时间轴。录音旁有同名现场日志时，还会尝试生成「两稿核对.txt」，标出可能需要回听的差异。时间范围仅对应整段，不能当作逐词时间戳。
 - **单句悬浮字幕**。按 `⌘L` 显示透明字幕，可锁定鼠标穿透，方便在播放全屏画面时查看。
 - **OBS 透明字幕源**。在 OBS 添加「浏览器」源，将 URL 设为 `http://127.0.0.1:47800/caption`。
@@ -18,7 +18,7 @@
 
 ### 快速补转
 
-1. 打开侧栏，在顶部确认版本为 v0.3.3。开始前请退出其他版本，避免连接到旧的调度服务。
+1. 打开侧栏，在顶部确认版本为 v0.3.4。开始前请退出其他版本，避免连接到旧的调度服务。
 2. 结束录音后，在「会后补转」里选取最近 50 条本地录音中的一条。异常中断的录音会标记「待恢复」。先核对当前热词，特别是姓名和机构名。
 3. 点击「开始补转」。可查看进度并取消。补转期间无法同时开始录音，结束后自动切回实时引擎。
 4. 点击「定位上次补转稿」查看结果。每次生成独立目录，位于 `~/Library/Application Support/com.r2t2.transcriber/data/补转/`。人名、数字、否定词和引语请对照原音核实。
@@ -29,7 +29,7 @@
 
 ### 方式一 · 下载 Release 安装镜像
 
-1. 从 [GitHub Releases](https://github.com/wg1425199639-lgtm/r2t2-transcriber/releases/tag/v0.3.3) 下载并打开 `R2T2-Transcriber-v0.3.3-macos-arm64.dmg`，将 **R2T2 Transcriber.app** 拖到 **Applications**。发行包内置 Node.js、调度服务、采集工具、推理引擎及 VAD 模型。
+1. 从 [GitHub Releases](https://github.com/wg1425199639-lgtm/r2t2-transcriber/releases/tag/v0.3.4) 下载并打开 `R2T2-Transcriber-v0.3.4-macos-arm64.dmg`，将 **R2T2 Transcriber.app** 拖到 **Applications**。发行包内置 Node.js、调度服务、采集工具、推理引擎及 VAD 模型。
 2. 已有本地模型可跳过此步。首次使用时，在终端下载约 2.48 GB 的 Q8_0 权重。下载完成后即可离线使用。
 
    ```sh
@@ -73,7 +73,7 @@ cmake --build third_party/audio.cpp/build/macos-metal-release --parallel --targe
 ## 架构
 
 ```text
-采集层   Swift · ScreenCaptureKit / AVAudioEngine
+采集层   Swift · ScreenCaptureKit / Core Audio AUHAL
            │ 裸 PCM · 16 kHz / Mono / int16 LE
            ▼
 调度层   Node.js + TypeScript · Silero VAD · 分段、热词与记录

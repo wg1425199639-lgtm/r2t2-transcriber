@@ -127,6 +127,9 @@ do {
             let capture = MicCapture(frameBytes: options.frameDuration.bytes)
             try capture.start(channel: options.channel, deviceUID: options.deviceID, dumpPath: options.dumpWAVPath) { error in
                 if let error {
+                    if case MicCapture.StartError.deviceUnavailable(let reason) = error {
+                        fail("DEVICE_UNAVAILABLE", reason, status: 4)
+                    }
                     fail("INTERNAL_ERROR", error.localizedDescription, status: 5)
                 }
                 exit(0)

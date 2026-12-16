@@ -192,7 +192,7 @@ export interface AsrAdapter {
 
 | 层 | Mac（现） | Windows（后） | 跨平台共享 |
 |---|---|---|---|
-| 采集 | `capture/mac` Swift, ScreenCaptureKit + AVAudioEngine | `capture/win` WASAPI Loopback + 麦克风，同一 CLI 契约 | stdout PCM 契约、stderr JSON |
+| 采集 | `capture/mac` Swift, ScreenCaptureKit + Core Audio AUHAL | `capture/win` WASAPI Loopback + 麦克风，同一 CLI 契约 | stdout PCM 契约、stderr JSON |
 | 权限 | 屏幕录制/麦克风 TCC | 无 | `PERM_DENIED` 码 |
 | 引擎 | audio.cpp Metal | audio.cpp CUDA / Vulkan | `AsrAdapter` |
 | 引擎路径/可执行名 | `audiocpp_server` | `audiocpp_server.exe` | `config.ts` 按 `process.platform` 解析 |

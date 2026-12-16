@@ -381,17 +381,19 @@ class Recording {
     if (source.deviceId !== undefined) args.push("--device-id", source.deviceId);
     if (source.channel) args.push("--channel", String(source.channel));
     let child: ChildProcess | undefined;
+    let detail = "";
     const capture = new ManagedProcess(CAPTURE_PATH, args, { stdio: ["ignore", "pipe", "pipe"] }, {
-      onWarn: (msg) => {
-        if (!signal.aborted && child?.exitCode !== 2 && child?.exitCode !== 3) {
-          this.warn("CAPTURE_RESTARTING", "采集中断，正在重新连接设备。");
-        }
+      onWarn: () => {
+        if (signal.aborted || child?.exitCode === 2 || child?.exitCode === 3 || source.backup) return;
+        if (!this.started && source.source === "mic" && child?.exitCode === 4) return;
+        this.warn("CAPTURE_RESTARTING", (this.started ? "采集中断，正在重连。" : "尚未收到音频，正在重试。") + detail);
       },
-      onFatal: (msg) => this.fail(new Error(msg)),
+      onFatal: () => this.fail(new Error((this.started ? "采集多次中断，已停止。" : "未采到音频，请刷新音源后重试。") + detail)),
     });
     this.capture = capture;
     capture.start();
     child = capture.current;
+    const firstChild = child;
     while (!signal.aborted && child?.stdout && child.stderr) {
       const current = child;
       const { stdout, stderr } = child;
@@ -404,17 +406,25 @@ class Recording {
         });
       });
       const logs = createInterface({ input: stderr, crlfDelay: Infinity });
-      logs.on("line", (line) => this.captureDiagnostic(line));
+      detail = "";
+      logs.on("line", (line) => {
+        const error = this.captureDiagnostic(line);
+        if (error) detail = error;
+      });
       logs.on("error", (error) => {
         if (!signal.aborted) this.warn("CAPTURE_STREAM", errorText(error));
       });
       let lastFrame = performance.now();
       let ready = false;
-      logs.on("line", line => { if (line.includes('"READY"')) ready = true; });
+      let received = false;
+      logs.on("line", line => {
+        if (line.includes('"READY"')) { ready = true; lastFrame = performance.now(); }
+      });
       const watchdog = source.source === "mic" ? setInterval(() => {
         if (!ready || signal.aborted || current.exitCode !== null) return;
         if (performance.now() - lastFrame > (this.started ? 2000 : 8000)) {
-          this.warn("NO_FRAMES", "输入设备停止传输音频，正在恢复采集。");
+          detail = "设备没有传输音频。";
+          this.warn("NO_FRAMES", detail + "正在恢复采集。");
           current.kill("SIGKILL");
         }
       }, 500) : undefined;
@@ -424,6 +434,10 @@ class Recording {
           ready = true;
           lastFrame = performance.now();
           await this.enqueue(frame);
+          if (!received && current !== firstChild && !this.failure) {
+            this.warn("CAPTURE_RESUMED", "已恢复音频输入，请核对中断期间的录音。");
+          }
+          received = true;
         }
       } finally {
         clearInterval(watchdog);
@@ -432,15 +446,21 @@ class Recording {
       const result = await exit;
       if (signal.aborted) return;
       if (result.error) throw result.error;
-      if (result.code === 3) throw new Error("PERM_DENIED: audio capture permission denied");
-      if (this.started && source.backup && result.code !== 2) {
+      if (result.code === 3) throw new Error(source.source === "mic"
+        ? "无法访问麦克风，请在系统设置的隐私与安全性中允许麦克风访问。"
+        : "请在系统设置中允许屏幕与系统音频录制。");
+      if (source.backup && result.code !== 2) {
         await capture.stop();
         if (signal.aborted) return;
         this.audioIndex.fallbackAtMs = Date.now();
         this.audioIndexDirty = true;
         void this.flushAudioIndex();
-        this.warn("BACKUP_MIC", "外部输入中断，切换至内置麦克风。请检查电平，恢复外接设备后停止并重新开始。");
+        this.warn("BACKUP_MIC", (this.started ? "外部输入中断。" : "外部输入启动失败。") +
+          "已改用内置麦克风，请检查电平。重新选择外接设备前请先停止。");
         return this.readCapture({ kind: "capture", source: "mic", deviceId: source.backup });
+      }
+      if (!this.started && source.source === "mic" && result.code === 4) {
+        throw new Error("麦克风启动失败，未录到音频。" + detail + "。请刷新音源并重新选择。");
       }
       if (result.code === 0 || result.code === 2) {
         throw new Error(`Audio capture exited with code ${result.code}`);
@@ -456,7 +476,7 @@ class Recording {
     if (!signal.aborted) throw new Error("Audio capture stdout is unavailable");
   }
 
-  private captureDiagnostic(line: string): void {
+  private captureDiagnostic(line: string): string | undefined {
     console.error(line);
     let value: unknown;
     try {
@@ -464,6 +484,8 @@ class Recording {
     } catch {
       return;
     }
+    if (typeof value === "object" && value !== null && "lvl" in value && value.lvl === "error"
+      && "msg" in value && typeof value.msg === "string") return value.msg.slice(0, 200);
     if (typeof value === "object" && value !== null && "lvl" in value && value.lvl === "warn"
       && "code" in value && typeof value.code === "string" && "msg" in value && typeof value.msg === "string") {
       this.emit({ type: "warn", code: value.code, msg: value.msg });

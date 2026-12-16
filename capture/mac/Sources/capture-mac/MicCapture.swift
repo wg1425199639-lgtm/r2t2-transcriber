@@ -29,7 +29,7 @@ final class MicCapture {
         case planar([[Float]])
     }
 
-    private let engine = AVAudioEngine()
+    private let inputUnit = InputUnit()
     private let queue = DispatchQueue(label: "capture-mac.mic.pcm")
     private let availableBuffers = DispatchSemaphore(value: 8)
     private let stopLock = NSLock()
@@ -54,16 +54,8 @@ final class MicCapture {
 
     func start(channel: Int, deviceUID: String?, dumpPath: String?, onExit: @escaping (Error?) -> Void) throws {
         try Self.authorize()
-        let input = engine.inputNode
-        if let deviceUID {
-            try Self.bind(deviceUID, to: input)
-        }
-
-        let hardware = input.inputFormat(forBus: 0)
-        let format = input.outputFormat(forBus: 0)
-        guard hardware.sampleRate > 0, hardware.channelCount > 0,
-              format.sampleRate.isFinite, format.sampleRate > 0,
-              format.commonFormat == .pcmFormatFloat32,
+        let format = try inputUnit.configure(device: Self.resolveDevice(deviceUID))
+        guard format.commonFormat == .pcmFormatFloat32,
               let route = InputRoute(count: Int(format.channelCount), channel: channel) else {
             throw StartError.deviceUnavailable("所选声道不可用，请检查音频输入和声道设置")
         }
@@ -84,11 +76,12 @@ final class MicCapture {
                 wav = try dumpPath.map { try WavDump(path: $0) }
                 try prepareStdout()
             }
-            input.installTap(onBus: 0, bufferSize: 1_024, format: nil) { buffer, _ in
-                self.enqueue(buffer, expectedFormat: format, route: route)
-            }
             do {
-                try engine.start()
+                try inputUnit.start(receive: { [weak self] buffer in
+                    self?.enqueue(buffer, expectedFormat: format, route: route)
+                }, failed: { [weak self] status in
+                    self?.requestStop(StartError.deviceUnavailable("音频设备读取失败（Core Audio \(status)）"))
+                })
                 if let deviceUID {
                     let timer = DispatchSource.makeTimerSource(queue: .main)
                     timer.schedule(deadline: .now() + 1, repeating: 1)
@@ -101,11 +94,7 @@ final class MicCapture {
                     timer.resume()
                 }
             } catch {
-                engine.stop()
-                input.removeTap(onBus: 0)
-                if let deviceUID {
-                    throw StartError.deviceUnavailable("Could not start microphone \(deviceUID): \(error.localizedDescription)")
-                }
+                inputUnit.stop()
                 throw error
             }
         } catch {
@@ -131,7 +120,18 @@ final class MicCapture {
         throw StartError.permissionDenied
     }
 
-    private static func bind(_ uid: String, to input: AVAudioInputNode) throws {
+    private static func resolveDevice(_ uid: String?) throws -> AudioDeviceID {
+        guard let uid else {
+            var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            var device = AudioDeviceID(kAudioObjectUnknown)
+            var size = UInt32(MemoryLayout.size(ofValue: device))
+            guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
+                0, nil, &size, &device) == noErr, device != kAudioObjectUnknown else {
+                throw StartError.deviceUnavailable("找不到默认麦克风")
+            }
+            return device
+        }
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -152,16 +152,10 @@ final class MicCapture {
         address.mSelector = kAudioDevicePropertyStreams
         address.mScope = kAudioObjectPropertyScopeInput
         guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr,
-              size > 0, let unit = input.audioUnit else {
+              size > 0 else {
             throw StartError.deviceUnavailable("Device has no usable microphone input: \(uid)")
         }
-        let status = AudioUnitSetProperty(
-            unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-            &device, UInt32(MemoryLayout.size(ofValue: device))
-        )
-        guard status == noErr else {
-            throw StartError.deviceUnavailable("Could not select microphone \(uid) (OSStatus \(status))")
-        }
+        return device
     }
 
     private func enqueue(_ buffer: AVAudioPCMBuffer, expectedFormat: AVAudioFormat, route: InputRoute) {
@@ -177,7 +171,7 @@ final class MicCapture {
             return
         }
 
-        // The tap owns its sample memory only until the callback returns.
+        // The input unit owns its sample memory only until the callback returns.
         let channels = Int(expectedFormat.channelCount)
         let samples: Samples
         if expectedFormat.isInterleaved && channels == route.indices.count {
@@ -321,8 +315,7 @@ final class MicCapture {
     private func requestStop(_ error: Error? = nil) {
         guard beginStopping() else { return }
         DispatchQueue.main.async {
-            self.engine.stop()
-            self.engine.inputNode.removeTap(onBus: 0)
+            self.inputUnit.stop()
             self.cancelSignals()
             do {
                 let processingError = try self.queue.sync {
