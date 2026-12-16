@@ -207,7 +207,6 @@ class Recording {
   private audioIndexDirty = false;
   private audioIndexWrite?: Promise<void>;
   private audioIndexTimer?: NodeJS.Timeout;
-  private recentContext = "";
   private readonly frameBytes: number;
   private readonly lagFrames: number;
   private vad?: SileroVad;
@@ -622,7 +621,7 @@ class Recording {
     const offsetSec = startByte / (SAMPLE_RATE * SAMPLE_BYTES);
     if (this.active) throw new Error("An ASR segment is already open");
     this.openedSegmentId = action.segmentId;
-    const context = this.hotwords.toPromptContext(this.recentContext);
+    const context = this.hotwords.toPromptContext();
     let session: AsrSession;
     try {
       session = await this.adapter.openSession({ language: "Chinese", chunkMs: this.frameMs, context });
@@ -638,7 +637,6 @@ class Recording {
       if (this.active !== segment || segment.failed || !text) return;
       const tsMs = Date.now();
       this.ensureSegmentStart(segment, tsMs);
-      this.recentContext = (this.recentContext + text).slice(-160);
       this.record({ type: "transcript.delta", segmentId: segment.id, seq: segment.nextSeq++, text, tsMs });
     });
     session.onError((error) => this.abortSegment(segment, error));
