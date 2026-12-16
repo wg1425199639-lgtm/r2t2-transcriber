@@ -38,6 +38,7 @@ export interface SessionSnapshot {
   proofLlm?: Omit<Message<"proof.llm.config">, "type">;
   proofLlmTest?: Omit<Message<"proof.llm.test.result">, "type">;
   proofLlmTesting?: boolean;
+  knowledge?: Omit<Message<"knowledge.status">, "type">;
   captionStyle: Omit<Message<"caption.style">, "type">;
   connectionStatus: ConnectionStatus;
   warmedUp?: boolean;
@@ -170,6 +171,13 @@ export class SessionStore {
     if (!sent) this.update({ proofLlmTesting: false });
     return sent;
   };
+
+  reloadKnowledge = (): boolean => this.client.send({ type: "knowledge.reload" });
+
+  importKnowledgeDraft = (filename: string, content: string): boolean =>
+    this.client.send({ type: "knowledge.importDraft", filename, content });
+
+  clearKnowledgeDraft = (): boolean => this.client.send({ type: "knowledge.clearDraft" });
 
   refreshDevices = (): boolean => this.client.send({ type: "devices.list" });
 
@@ -444,6 +452,11 @@ export class SessionStore {
       case "proof.llm.result":
         this.applyLlmChecks(message);
         break;
+      case "knowledge.status": {
+        const { type: _type, ...knowledge } = message;
+        this.update({ knowledge });
+        break;
+      }
       case "warmup":
         this.update({ warmedUp: message.ready });
         break;

@@ -1,5 +1,5 @@
-import { ChevronDown, Sparkles } from "lucide-react";
-import { useEffect, useState } from "react";
+import { BookOpen, ChevronDown, RefreshCw, Sparkles, Upload, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { sessionStore, useSessionStore } from "../store/session";
 import { Button } from "./ui/button";
 
@@ -9,7 +9,7 @@ const PRESETS = [
 ] as const;
 
 export function ProofLlmPanel() {
-  const { proofLlm, proofLlmTest, proofLlmTesting, connectionStatus } = useSessionStore();
+  const { proofLlm, proofLlmTest, proofLlmTesting, knowledge, connectionStatus } = useSessionStore();
   const [expanded, setExpanded] = useState(false);
   const [enabled, setEnabled] = useState(false);
   const [baseUrl, setBaseUrl] = useState("http://127.0.0.1:1234/v1");
@@ -17,6 +17,8 @@ export function ProofLlmPanel() {
   const [apiKey, setApiKey] = useState("");
   const [dirty, setDirty] = useState(false);
   const [savedNotice, setSavedNotice] = useState("");
+  const [kbNotice, setKbNotice] = useState("");
+  const draftInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!proofLlm || dirty) return;
@@ -44,6 +46,39 @@ export function ProofLlmPanel() {
     sessionStore.testProofLlm({ baseUrl, model, apiKey });
   };
 
+  const handleReloadKb = () => {
+    setKbNotice("");
+    if (sessionStore.reloadKnowledge()) {
+      setKbNotice("已触发知识库热重载。");
+    }
+  };
+
+  const handleDraftFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const trimmed = text.trim();
+      if (!trimmed) {
+        setKbNotice("所选文件为空，未导入词条。");
+        return;
+      }
+      const ok = sessionStore.importKnowledgeDraft(file.name, trimmed.slice(0, 195_000));
+      setKbNotice(ok ? `已导入临时发言稿：${file.name}` : "发送失败，请确认连接状态。");
+    } catch {
+      setKbNotice("读取发言稿失败，请确认文件编码为 UTF-8。");
+    }
+  };
+
+  const handleClearDraft = () => {
+    if (sessionStore.clearKnowledgeDraft()) {
+      setKbNotice("已清除临时发言稿词库。");
+    }
+  };
+
+  const totalKbCount = (knowledge?.totalEntries ?? 0) + (knowledge?.draftEntries ?? 0);
+
   return (
     <section className="shrink-0 border-t border-divider px-3 py-2 text-xs">
       <button
@@ -60,7 +95,7 @@ export function ProofLlmPanel() {
         <ChevronDown size={14} className={expanded ? "rotate-180" : ""} />
       </button>
       {expanded && (
-        <div className="grid max-h-[280px] min-w-0 gap-2 overflow-y-auto py-1 pr-0.5">
+        <div className="grid max-h-[380px] min-w-0 gap-2 overflow-y-auto py-1 pr-0.5">
           <label className="flex cursor-pointer items-center gap-2 text-foreground">
             <input
               type="checkbox"
@@ -182,6 +217,81 @@ export function ProofLlmPanel() {
           <p className="leading-5 text-muted-foreground">
             推荐在 LM Studio 加载 1.7B–4B 的 4-bit 中文小模型（约占 1.5–2.5 GB 内存），未开启时自动回落内置校对。
           </p>
+
+          <div className="mt-1 grid gap-1.5 border-t border-divider pt-2">
+            <div className="flex items-center gap-1.5 font-medium text-foreground">
+              <BookOpen size={13} />
+              <span>政企专名知识库</span>
+              <span className="ml-auto text-[11px] text-primary">
+                {knowledge ? `${totalKbCount} 词条` : "未加载"}
+              </span>
+            </div>
+
+            <p className="leading-4 text-[11px] text-muted-foreground">
+              {knowledge
+                ? `常驻 ${knowledge.totalEntries} 条（${knowledge.files.length} 文件）· ${knowledge.pinyinReady ? "拼音模糊索引就绪" : "字面匹配"}`
+                : "等待连接调度器…"}
+            </p>
+
+            {knowledge && knowledge.draftEntries > 0 && (
+              <div className="flex items-center gap-1 rounded border border-divider bg-elevated px-2 py-1 text-[11px] text-foreground">
+                <span className="min-w-0 flex-1 truncate" title={knowledge.draftFilename}>
+                  临时稿：{knowledge.draftFilename || "已导入"}（+{knowledge.draftEntries}）
+                </span>
+                <button
+                  type="button"
+                  aria-label="清除临时发言稿"
+                  disabled={!connected}
+                  onClick={handleClearDraft}
+                  className="shrink-0 text-muted-foreground hover:text-foreground disabled:opacity-40"
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            )}
+
+            <input
+              ref={draftInputRef}
+              type="file"
+              accept=".txt,.md,text/plain,text/markdown"
+              className="hidden"
+              onChange={(event) => void handleDraftFileChange(event)}
+            />
+
+            <div className="flex gap-1.5">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!connected}
+                className="flex-1 gap-1 px-2 text-[11px]"
+                onClick={handleReloadKb}
+              >
+                <RefreshCw size={12} />
+                重载知识库
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!connected}
+                className="flex-1 gap-1 px-2 text-[11px]"
+                onClick={() => draftInputRef.current?.click()}
+              >
+                <Upload size={12} />
+                导入发言稿
+              </Button>
+            </div>
+
+            {knowledge?.error && (
+              <p role="status" className="leading-4 text-[11px] text-[var(--danger)]">
+                词库警告：{knowledge.error}
+              </p>
+            )}
+            {kbNotice && (
+              <p role="status" className="leading-4 text-[11px] text-muted-foreground">
+                {kbNotice}
+              </p>
+            )}
+          </div>
         </div>
       )}
     </section>

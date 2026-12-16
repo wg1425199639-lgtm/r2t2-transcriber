@@ -35,6 +35,11 @@ const proofLlmFields = {
   apiKey: z.string().max(300),
 };
 const proofLlmStatus = z.enum(["disabled", "ready", "error"]);
+const knowledgeFileSummary = z.object({
+  name: z.string(),
+  entries: nonNegativeInteger,
+  updatedAt: z.string().optional(),
+}).strict();
 const captionStyleFields = {
   fontSize: z.number().int().min(16).max(96),
   maxLines: z.number().int().min(1).max(4),
@@ -61,6 +66,14 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
     previous: z.string().max(400).optional(),
     current: z.string().min(1).max(400),
   }).strict(),
+  z.object({ type: z.literal("knowledge.get") }).strict(),
+  z.object({ type: z.literal("knowledge.reload") }).strict(),
+  z.object({
+    type: z.literal("knowledge.importDraft"),
+    filename: z.string().min(1).max(200),
+    content: z.string().min(1).max(200_000),
+  }).strict(),
+  z.object({ type: z.literal("knowledge.clearDraft") }).strict(),
   z.object({ type: z.literal("hello"), v: version, role: z.enum(["app", "caption"]).optional() }).strict(),
   z.object({ type: z.literal("recovery.list") }).strict(),
   z.object({ type: z.literal("recovery.start"), id: z.string().uuid() }).strict(),
@@ -126,6 +139,17 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
     currentEdits: z.array(proofEdit).max(40),
     previousEdits: z.array(proofEdit).max(40),
     detail: z.string().optional(),
+  }).strict(),
+  z.object({
+    type: z.literal("knowledge.status"),
+    ready: z.boolean(),
+    totalEntries: nonNegativeInteger,
+    draftEntries: nonNegativeInteger,
+    draftFilename: z.string().optional(),
+    files: z.array(knowledgeFileSummary),
+    dir: z.string(),
+    pinyinReady: z.boolean(),
+    error: z.string().optional(),
   }).strict(),
   z.object({ type: z.literal("warmup"), ready: z.boolean() }).strict(),
   z.object({ type: z.literal("state"), state: sessionState, vad: vadState }).strict(),

@@ -1,5 +1,6 @@
 import type { Edit } from "./proof-model.js";
 import { normalizeBaseUrl, type ProofLlmConfig } from "./proof-llm-store.js";
+import { formatKnowledgeHint, type KnowledgeMatch } from "./phonetic-rag.js";
 
 export type ProofLlmStatus = "disabled" | "ready" | "error";
 
@@ -16,6 +17,7 @@ export interface ProofLlmCheckRequest {
   current: string;
   hotwords: string[];
   background: string;
+  knowledge?: KnowledgeMatch[];
   done: (result: { ok: boolean; currentEdits: Edit[]; previousEdits: Edit[]; detail?: string }) => void;
 }
 
@@ -32,11 +34,11 @@ const TRIVIAL_SEGMENT = /^[\s，。！？；：、,.!?;:~…]*([嗯啊哦呃哎�
 
 const SYSTEM_PROMPT = [
   "你是中文实时语音转写纠错助手。",
-  "任务：结合上下文与热词，只修正明显的同音字、近音词、ASR误识别和专名/热词错误。",
+  "任务：结合上下文、热词与参考词库，只修正明显的同音字、近音词、ASR误识别和专名/热词错误。",
   "示例：“领导的人民不出错”→“领导的人名不出错”；“其实一八是定稿”→“其实一般是定稿”；“吃了三十六局”→“吃了36G”。",
   "严格要求：",
   "1. 禁止改写句式、润色口语、删减重复词、合并或改写句子意思。",
-  "2. 不要随意修改未出错的数字、金额、日期或正常词语。",
+  "2. 不要随意修改未出错的数字、金额、日期或正常词语；参考词库仅用于修正明显的同音/近音专名或政策误听，严禁将语义正常的常用词误改为领导人名或地名。",
   "3. 仅输出严格 JSON 对象，不要解释，不要 markdown 代码块。",
   '4. 格式：{"current":"纠错后的当前句","previous":"纠错后的上一句（仅当提供了上一句且结合当前句确有明显误识别时修改，否则原样返回）"}',
   "5. 若某句无需修改，必须逐字原样返回。",
@@ -162,7 +164,14 @@ export function extractSpanEdits(
     const bStart = j;
     while (i < m || j < n) {
       if (i < m && j < n && a[i] === b[j]) break;
-      if (i < m && (j >= n || dp[(i + 1) * stride + j]! >= dp[i * stride + (j + 1)]!)) {
+      const down = i < m ? dp[(i + 1) * stride + j]! : -1;
+      const right = j < n ? dp[i * stride + (j + 1)]! : -1;
+      const diag = i < m && j < n ? dp[(i + 1) * stride + (j + 1)]! : -1;
+      if (i < m && j < n && down === right && down === diag) {
+        // Prefer 1-to-1 substitution alignment when LCS length ties (e.g. "食物五" -> "十五五").
+        i++;
+        j++;
+      } else if (i < m && (j >= n || down >= right)) {
         i++;
       } else {
         j++;
@@ -212,9 +221,14 @@ export function buildUserPrompt(params: {
   current: string;
   hotwords: string[];
   background: string;
+  knowledge?: readonly KnowledgeMatch[];
 }): string {
   const parts: string[] = [];
   if (params.hotwords.length) parts.push(`热词（优先保留或纠错为这些词）：${params.hotwords.slice(0, 40).join("、")}`);
+  if (params.knowledge?.length) {
+    const hint = formatKnowledgeHint(params.knowledge);
+    if (hint) parts.push(hint);
+  }
   if (params.background.trim()) parts.push(`背景：${params.background.trim().slice(0, 120)}`);
   if (params.context.length) parts.push(`更早上下文（只读，不要输出）：\n${params.context.join("\n")}`);
   if (params.previous) parts.push(`上一句（previous）：${params.previous}`);
@@ -416,6 +430,7 @@ export class ProofLlmService {
                 current: job.current,
                 hotwords: job.hotwords,
                 background: job.background,
+                knowledge: job.knowledge,
               }),
             },
           ],
@@ -440,11 +455,21 @@ export class ProofLlmService {
       const parsed = parseLlmJson(content);
       if (!parsed) throw new Error("模型输出不是有效 JSON");
 
+      const protectedCurrent = [
+        ...job.hotwords,
+        ...(job.knowledge ?? []).filter(m => m.exactHit && job.current.includes(m.term)).map(m => m.term),
+      ];
+      const protectedPrevious = job.previous
+        ? [
+            ...job.hotwords,
+            ...(job.knowledge ?? []).filter(m => m.exactHit && job.previous!.includes(m.term)).map(m => m.term),
+          ]
+        : job.hotwords;
       const currentEdits = parsed.current
-        ? extractSpanEdits(job.current, parsed.current, job.hotwords)
+        ? extractSpanEdits(job.current, parsed.current, protectedCurrent)
         : [];
       const previousEdits = job.previous && parsed.previous
-        ? extractSpanEdits(job.previous, parsed.previous, job.hotwords)
+        ? extractSpanEdits(job.previous, parsed.previous, protectedPrevious)
         : [];
 
       if (this.status !== "ready" || this.detail !== undefined || this.activeModel !== model) {

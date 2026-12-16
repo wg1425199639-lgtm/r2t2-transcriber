@@ -1,6 +1,7 @@
 import { ProofService } from "./proof-service.js";
 import { ProofLlmStore } from "./proof-llm-store.js";
 import { ProofLlmService, testLlmConnection } from "./proof-llm.js";
+import { KnowledgeStore } from "./phonetic-rag.js";
 import { CaptionStyleStore } from "./caption-style-store.js";
 import { recentRecordings, recoverRecording, type RecoveryStatus } from "./recovery.js";
 import { execFile, type ChildProcess } from "node:child_process";
@@ -751,6 +752,7 @@ class Scheduler {
   private readonly proof = new ProofService(status => this.ws.broadcast({ type: "proof.status", status }));
   private readonly proofLlmStore = new ProofLlmStore();
   private readonly proofLlm: ProofLlmService;
+  private readonly knowledge = new KnowledgeStore();
   private readonly captionStyleStore = new CaptionStyleStore();
   private readonly hotwords = new HotwordsStore();
   private readonly adapter: AsrAdapter;
@@ -787,6 +789,12 @@ class Scheduler {
       this.proofLlm.updateConfig(this.proofLlmStore.load());
     } catch (error) {
       console.error("[scheduler] failed to load proof-llm config:", error);
+    }
+    try {
+      const kb = this.knowledge.load();
+      console.error(`[scheduler] knowledge loaded: ${kb.totalEntries} entries (${kb.files.length} files, pinyin=${kb.pinyinReady})`);
+    } catch (error) {
+      console.error("[scheduler] failed to load knowledge base:", error);
     }
     try {
       this.captionStyleStore.load();
@@ -941,12 +949,19 @@ class Scheduler {
       }
       case "proof.llm.check": {
         const hw = this.hotwords.get();
+        const knowledge = this.knowledge.retrieve({
+          current: message.current,
+          previous: message.previous,
+          context: message.context,
+          hotwords: hw.hotwords,
+        });
         this.proofLlm.submit({
           context: message.context,
           previous: message.previous,
           current: message.current,
           hotwords: hw.hotwords,
           background: hw.background,
+          knowledge,
           done: (result) => this.ws.send(ws, {
             type: "proof.llm.result",
             requestId: message.requestId,
@@ -958,6 +973,21 @@ class Scheduler {
         });
         break;
       }
+      case "knowledge.get":
+        this.ws.send(ws, this.knowledgeStatusMessage());
+        break;
+      case "knowledge.reload":
+        this.knowledge.load();
+        this.ws.broadcast(this.knowledgeStatusMessage());
+        break;
+      case "knowledge.importDraft":
+        this.knowledge.importDraft(message.filename, message.content);
+        this.ws.broadcast(this.knowledgeStatusMessage());
+        break;
+      case "knowledge.clearDraft":
+        this.knowledge.clearDraft();
+        this.ws.broadcast(this.knowledgeStatusMessage());
+        break;
       case "hello":
         this.ws.send(ws, {
           type: "hello.ok",
@@ -971,6 +1001,7 @@ class Scheduler {
         this.ws.send(ws, this.state);
         this.ws.send(ws, { type: "proof.status", status: this.proof.status });
         this.ws.send(ws, this.proofLlmConfigMessage());
+        this.ws.send(ws, this.knowledgeStatusMessage());
         this.ws.send(ws, { type: "caption.style", ...this.captionStyleStore.get() });
         this.ws.send(ws, { type: "warmup", ready: this.warmedUp });
         this.ws.send(ws, this.hotwordsMessage());
@@ -1104,6 +1135,13 @@ class Scheduler {
       status: state.status,
       ...(state.activeModel ? { activeModel: state.activeModel } : {}),
       ...(state.detail ? { detail: state.detail } : {}),
+    };
+  }
+
+  private knowledgeStatusMessage(): Extract<ServerMessage, { type: "knowledge.status" }> {
+    return {
+      type: "knowledge.status",
+      ...this.knowledge.getStatus(),
     };
   }
 

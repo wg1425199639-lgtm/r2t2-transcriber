@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ProofLlmStore } from "./proof-llm-store.js";
 import {
   ProofLlmService,
+  buildUserPrompt,
   extractSpanEdits,
   parseLlmJson,
   stripThinking,
@@ -36,6 +37,10 @@ describe("proof-llm parsing and diff guardrails", () => {
     expect(extractSpanEdits("已经吃了三十六局了。", "已经吃了36G了。")).toEqual([
       { offset: 4, from: "三十六局", to: "36G" },
     ]);
+    // Repeated-character substitution must preserve exact length ("食物五" -> "十五五", not "十五").
+    expect(extractSpanEdits("今年是食物五规划开局之年", "今年是十五五规划开局之年")).toEqual([
+      { offset: 3, from: "食物", to: "十五" },
+    ]);
   });
 
   it("blocks digit alterations, paraphrases, filler deletions, and protected hotwords", () => {
@@ -47,6 +52,23 @@ describe("proof-llm parsing and diff guardrails", () => {
     expect(extractSpanEdits("领导的人民不出错", "领导的人名不出错", ["人名"])).toEqual([
       { offset: 4, from: "民", to: "名" },
     ]);
+  });
+
+  it("builds user prompt with compact knowledge hints without exceeding budget", () => {
+    const prompt = buildUserPrompt({
+      context: [],
+      previous: "昨天郑善杰在会上指出",
+      current: "要加快培育新智生产力",
+      hotwords: ["十五五"],
+      background: "政企工作会",
+      knowledge: [
+        { term: "新质生产力", category: "政策热词", desc: "以创新为主导的先进生产力质态", score: 1.2, matchedSpan: "新智生产力", exactHit: false, source: "kb" },
+        { term: "郑栅洁", category: "部委负责人", desc: "国家发改委主任", score: 1.15, matchedSpan: "郑善杰", exactHit: false, source: "kb" },
+      ],
+    });
+    expect(prompt).toContain("参考专名与政策词库");
+    expect(prompt).toContain("新质生产力（以创新为主导的先进生产力质态）");
+    expect(prompt).toContain("郑栅洁（国家发改委主任）");
   });
 
   it("persists and normalizes LLM config atomically", () => {
@@ -75,6 +97,7 @@ describe("ProofLlmService against local OpenAI-compatible server", () => {
   it("auto-detects model, returns current and retroactive previous edits, and handles failure", async () => {
     let failMode: "none" | "error" | "truncated" = "none";
     let lastMaxTokens = 0;
+    let lastUserContent = "";
     const server = createServer((req, res) => {
       if (req.url === "/v1/models") {
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -97,8 +120,12 @@ describe("ProofLlmService against local OpenAI-compatible server", () => {
         const chunks: Buffer[] = [];
         req.on("data", (chunk: Buffer) => chunks.push(chunk));
         req.on("end", () => {
-          const parsedBody = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { max_tokens?: number };
+          const parsedBody = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            max_tokens?: number;
+            messages?: Array<{ role: string; content: string }>;
+          };
           lastMaxTokens = parsedBody.max_tokens ?? 0;
+          lastUserContent = parsedBody.messages?.find(m => m.role === "user")?.content ?? "";
           res.writeHead(200, { "Content-Type": "application/json" });
           if (failMode === "truncated") {
             res.end(JSON.stringify({
@@ -151,11 +178,15 @@ describe("ProofLlmService against local OpenAI-compatible server", () => {
           current: "这个发言稿其实一八是定稿",
           hotwords: [],
           background: "",
+          knowledge: [
+            { term: "新质生产力", category: "政策热词", desc: "先进生产力质态", score: 1.2, matchedSpan: "新智生产力", exactHit: false, source: "kb" },
+          ],
           done: resolve,
         });
       });
 
       expect(lastMaxTokens).toBeGreaterThanOrEqual(1024);
+      expect(lastUserContent).toContain("新质生产力（先进生产力质态）");
       expect(okResult).toEqual({
         ok: true,
         previousEdits: [{ offset: 8, from: "民", to: "名" }],
