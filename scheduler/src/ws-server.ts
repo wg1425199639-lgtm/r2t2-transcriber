@@ -452,7 +452,7 @@ const CAPTION_HTML = `<!doctype html>
           segmentText = "";
           renderedSegment = segment;
         }
-        segmentText += message.text;
+        segmentText = message.repair ? message.text : segmentText + message.text;
         render();
         caption.classList.add("visible");
         clearTimeout(hideTimer);

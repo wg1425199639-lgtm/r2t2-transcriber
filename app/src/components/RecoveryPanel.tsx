@@ -13,7 +13,7 @@ function duration(seconds: number): string {
 }
 
 export function RecoveryPanel() {
-  const { recovery, recoveryFiles, warmedUp, lastError, sessionState, connectionStatus, hotwords, background } = useControls();
+  const { recovery, recoveryFiles, warmedUp, lastError, sessionState, connectionStatus, meeting } = useControls();
   const [expanded, setExpanded] = useState(false);
   const [selection, setSelection] = useState("");
   const [showPath, setShowPath] = useState(false);
@@ -83,8 +83,8 @@ export function RecoveryPanel() {
                 ))}
               </select>
             </label>
-            <p className="leading-5 text-muted-foreground">{hotwords.length || background.trim()
-              ? "使用当前热词和背景，另存一份新稿。" : "建议先填发言人姓名，减少同音字错误。"}</p>
+            <p className="leading-5 text-muted-foreground">{meeting?.verifier
+              ? "不带提示重听原声，另存补转稿和独立复核稿。" : "不带提示重听原声，另存补转稿。独立复核未安装。"}</p>
             <Button size="sm" disabled={!exists || !available || !warmedUp}
               className="bg-primary text-white disabled:opacity-50"
               onClick={() => selected && sessionStore.recover(selected)}>{warmedUp ? "开始补转" : "等待引擎就绪"}</Button>

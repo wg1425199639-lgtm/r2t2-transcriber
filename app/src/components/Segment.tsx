@@ -118,6 +118,11 @@ export const Segment = memo(function Segment({ segment, hotwords, onUndo, onAcce
           })}
           {active && <span aria-hidden="true" className="transcript-caret" />}
         </p>
+        {segment.repair && <details className="my-1 select-text text-xs text-muted-foreground">
+          <summary className="cursor-pointer">{segment.repair.reason} · 查看原始识别及复核</summary>
+          <p>隔离原文　{segment.repair.original}</p>
+          {segment.repair.alternate && <p>独立复核　{segment.repair.alternate}</p>}
+        </details>}
         {onAccept && onUndo && segment.edits?.map(edit => edit.pending && !edit.undone && (
           <span key={edit.offset} className="mr-2 inline-flex select-none items-center gap-2 rounded-md border border-divider px-2 py-1 text-xs">
             <button type="button" className="cursor-pointer text-primary hover:underline"

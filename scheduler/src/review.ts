@@ -98,16 +98,19 @@ export function compare(live: string, timeline: string): string[] {
 export async function writeReview(pcm: string, timeline: string, dir: string): Promise<void> {
   if (!pcm.endsWith(".pcm")) return;
   const data = await readBounded(pcm.slice(0, -4) + ".jsonl");
-  const parts: string[] = [];
+  const parts = new Map<number, string>();
   for (const line of data.split("\n")) {
     if (!line.trim()) continue;
     try {
       const event: unknown = JSON.parse(line);
       if (event && typeof event === "object" && "type" in event && event.type === "transcript.delta"
-        && "text" in event && typeof event.text === "string") parts.push(event.text);
+        && "text" in event && typeof event.text === "string") {
+        const id = "segmentId" in event && typeof event.segmentId === "number" ? event.segmentId : -1;
+        parts.set(id, ("repair" in event && event.repair ? "" : parts.get(id) ?? "") + event.text);
+      }
     } catch { /* A crash may leave a partial line. */ }
   }
-  const changes = compare(parts.join(""), await readBounded(timeline));
+  const changes = compare([...parts.values()].join(""), await readBounded(timeline));
   const title = "【】标出两稿差异，时间为补转分段范围。已忽略大部分标点。两稿均可能有误，请核听原录音。";
   await writeFile(join(dir, "两稿核对.txt"), [title, ...(changes.length ? changes : ["未发现文字差异。"])].join("\n\n") + "\n");
 }

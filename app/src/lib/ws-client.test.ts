@@ -496,3 +496,31 @@ it("isolates high-frequency audio level ticks from main store subscribers", () =
   unsubLevel();
   store.dispose();
 });
+
+it("replaces partial echoes and logs only human acceptance and its undo", () => {
+  const store = new SessionStore(client);
+  store.connect();
+  const socket = latestSocket();
+  socket.open();
+  const emit = (message: ServerMessage) => socket.receive(JSON.stringify(message));
+  const recordingId = "c5eac463-2dca-48c6-8e1c-318ed984a219";
+  emit({ type: "segment.start", segmentId: 1, tsMs: 15, recordingId, offsetSec: 1.5 });
+  emit({ type: "transcript.delta", segmentId: 1, seq: 1, text: "错误开头", tsMs: 16 });
+  emit({ type: "transcript.delta", segmentId: 1, seq: 2, text: "今年新元区将开放", tsMs: 17,
+    repair: { reason: "复述", original: "错误开头和名单", alternate: "复核文字" } });
+  emit({ type: "segment.end", segmentId: 1, durMs: 100, reason: "stop" });
+  expect(store.exportSegments()[0]?.text).toBe("今年新元区将开放");
+  store.importKnowledgeDraft("brief.txt", "今年新园区将开放");
+  const request = socket.sent.at(-1) as { type: string; requestId: number };
+  expect(request.type).toBe("draft.check");
+  emit({ type: "draft.result", requestId: request.requestId, edits: [{ offset: 3, from: "元", to: "园" }] });
+  const learned = () => socket.sent.filter(m => (m as { type: string }).type === "learning.edit");
+  expect(learned()).toHaveLength(0);
+  expect(store.exportSegments()[0]?.text).toBe("今年新元区将开放");
+  store.acceptEdit(store.getSnapshot().segments[0]!, 3);
+  expect(store.exportSegments()[0]?.text).toBe("今年新园区将开放");
+  store.undoEdit(store.getSnapshot().segments[0]!, 3);
+  expect(store.exportSegments()[0]?.text).toBe("今年新元区将开放");
+  expect(learned()).toMatchObject([{ action: "accept", recordingId, offsetSec: 1.5 }, { action: "undo" }]);
+  store.dispose();
+});

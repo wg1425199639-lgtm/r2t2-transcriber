@@ -53,7 +53,18 @@ const captionStyleFields = {
   fontPreset: z.enum(["heiti", "pingfang", "sarasa", "songti"]),
 };
 
+const meetingMode = z.enum(["auto", "host", "statement", "question", "answer"]);
 export const clientMessageSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("meeting.set"), mode: meetingMode }).strict(),
+  z.object({
+    type: z.literal("learning.edit"), action: z.enum(["accept", "undo"]),
+    recordingId: z.string().uuid(), segmentId: nonNegativeInteger, offsetSec: timestamp,
+    context: z.string().max(128), edit: proofEdit,
+  }).strict(),
+  z.object({
+    type: z.literal("draft.check"), requestId: nonNegativeInteger,
+    text: z.string().min(1).max(2000),
+  }).strict(),
   z.object({
     type: z.literal("proof.check"), requestId: nonNegativeInteger, text: z.string().max(80), final: z.boolean(),
   }).strict(),
@@ -105,6 +116,11 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
 ]);
 
 export const serverMessageSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("meeting.status"), mode: meetingMode,
+    phase: z.enum(["host", "statement", "question", "answer"]), verifier: z.boolean(),
+  }).strict(),
+  z.object({ type: z.literal("draft.result"), requestId: nonNegativeInteger, edits: z.array(proofEdit) }).strict(),
   z.object({
     type: z.literal("hello.ok"),
     v: version,
@@ -168,11 +184,13 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
   }).strict(),
   z.object({
     type: z.literal("segment.start"),
+    recordingId: z.string().uuid().optional(), offsetSec: timestamp.optional(),
     segmentId: nonNegativeInteger,
     tsMs: timestamp,
   }).strict(),
   z.object({
     type: z.literal("transcript.delta"),
+    repair: z.object({ reason: z.string(), original: z.string(), alternate: z.string() }).optional(),
     segmentId: nonNegativeInteger,
     seq: nonNegativeInteger,
     text: z.string(),

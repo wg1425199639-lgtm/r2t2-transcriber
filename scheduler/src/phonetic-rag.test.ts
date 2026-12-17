@@ -244,3 +244,26 @@ describe("Phonetic RAG positive retrieval & anti-false-positive guardrails", () 
     }).success).toBe(true);
   });
 });
+
+it("requires matching context and refuses a minority draft spelling", () => {
+  const store = new KnowledgeStore(undefined, undefined, PinyinLexicon.fromPairs([
+    ["园", ["yuan"]], ["圆", ["yuan"]], ["元", ["yuan"]],
+  ]));
+  store.importDraft("brief.txt", "今年新圆区将开放。园区运行。园区管理。参观新园区的展览。");
+  expect(store.draftCorrections("今年新园区将开放")).toEqual([]);
+  expect(store.draftCorrections("参观新元区的展览")).toEqual([{ offset: 3, from: "元", to: "园" }]);
+  expect(store.draftCorrections("参观新年区的展览")).toEqual([]);
+  store.clearDraft();
+  expect(store.draftCorrections("参观新元区的展览")).toEqual([]);
+});
+
+it("suggests only a unique roster match beside an honorific", () => {
+  const store = new KnowledgeStore(undefined, undefined, PinyinLexicon.fromPairs([
+    ["明", ["ming"]], ["铭", ["ming"]], ["鸣", ["ming"]],
+  ]));
+  expect(store.nameSuggestions("有请张小明先生", ["张小铭"])).toEqual([{ offset: 2, from: "张小明", to: "张小铭" }]);
+  expect(store.nameSuggestions("有请张小明先生", ["张小铭", "张小鸣"])).toEqual([]);
+  expect(store.nameSuggestions("有请张小明先生", ["张小明", "张小铭"])).toEqual([]);
+  expect(store.nameSuggestions("有请张小明发言", ["张小铭"])).toEqual([]);
+  expect(store.nameSuggestions("有请张小明女士", ["李小铭"])).toEqual([]);
+});

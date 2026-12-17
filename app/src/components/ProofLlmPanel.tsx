@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { BookOpen, ChevronDown, RefreshCw, Sparkles, Upload, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { sessionStore, useControls } from "../store/session";
@@ -54,20 +55,32 @@ export function ProofLlmPanel() {
   };
 
   const handleDraftFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
+    const files = Array.from(event.target.files ?? []);
     event.target.value = "";
-    if (!file) return;
+    if (!files.length) return;
     try {
-      const text = await file.text();
-      const trimmed = text.trim();
+      const parts = [];
+      for (const file of files) {
+        if (file.size > 8 * 1024 * 1024) throw new Error("size");
+        const ext = file.name.split(".").pop()?.toLowerCase();
+        parts.push(ext === "doc" || ext === "docx"
+          ? await invoke<string>("read_word", { format: ext, bytes: Array.from(new Uint8Array(await file.arrayBuffer())) })
+          : await file.text());
+        if (!parts.at(-1)?.trim()) throw new Error("empty");
+      }
+      const trimmed = parts.join("\n").trim();
+      if (trimmed.length > 200_000) {
+        setKbNotice("合计超出 20 万字符，请精简后重试。");
+        return;
+      }
       if (!trimmed) {
         setKbNotice("所选文件为空，未导入词条。");
         return;
       }
-      const ok = sessionStore.importKnowledgeDraft(file.name, trimmed.slice(0, 195_000));
-      setKbNotice(ok ? `已导入临时发言稿：${file.name}` : "发送失败，请确认连接状态。");
+      const ok = sessionStore.importKnowledgeDraft(files.map(f => f.name).join("、").slice(0, 200), trimmed);
+      setKbNotice(ok ? `已导入 ${files.length} 份稿件，正在核对本场已完成的段落。建议需手动采纳。` : "发送失败，请确认连接状态。");
     } catch {
-      setKbNotice("读取发言稿失败，请确认文件编码为 UTF-8。");
+      setKbNotice("无法读取，请使用未加密的 Word 或 UTF-8 文本，单份不超过 8 MB。");
     }
   };
 
@@ -253,7 +266,7 @@ export function ProofLlmPanel() {
             <input
               ref={draftInputRef}
               type="file"
-              accept=".txt,.md,text/plain,text/markdown"
+              multiple accept=".doc,.docx,.txt,.md,text/plain,text/markdown"
               className="hidden"
               onChange={(event) => void handleDraftFileChange(event)}
             />
@@ -281,6 +294,7 @@ export function ProofLlmPanel() {
               </Button>
             </div>
 
+            <p className="text-[11px] text-muted-foreground">可多选 Word 或文本，替换临时稿。采纳和撤销记录仅保存在本机。</p>
             {knowledge?.error && (
               <p role="status" className="leading-4 text-[11px] text-[var(--danger)]">
                 词库警告：{knowledge.error}

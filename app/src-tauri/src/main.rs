@@ -394,10 +394,37 @@ fn set_overlay_click_through(app: tauri::AppHandle, enabled: bool) -> Result<(),
     Ok(())
 }
 
+#[tauri::command]
+async fn read_word(format: String, bytes: Vec<u8>) -> Result<String, String> {
+    if bytes.len() > 8 * 1024 * 1024 || !matches!(format.as_str(), "doc" | "docx") {
+        return Err("Invalid Word input".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || -> io::Result<String> {
+        let mut child = Command::new("/usr/bin/textutil")
+            .args(["-stdin", "-format", &format, "-convert", "txt", "-encoding", "UTF-8", "-stdout", "-noload", "-nostore"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        let writer = thread::spawn(move || input.write_all(&bytes));
+        let output = child.wait_with_output()?;
+        writer.join().map_err(|_| io::Error::other("Word input failed"))??;
+        if !output.status.success() || output.stdout.len() > 800_000 {
+            return Err(io::Error::other("Word conversion failed"));
+        }
+        String::from_utf8(output.stdout).map_err(io::Error::other)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .manage(Scheduler::default())
         .invoke_handler(tauri::generate_handler![
+            read_word,
             open_recordings_folder,
             reveal_in_finder,
             write_export_file,

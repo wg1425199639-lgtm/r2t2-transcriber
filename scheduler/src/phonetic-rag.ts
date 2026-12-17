@@ -385,6 +385,7 @@ function bigramKey(leftFuzzyId: number, rightFuzzyId: number): number {
 export class KnowledgeStore {
   private lexicon: PinyinLexicon;
   private kbEntries: KnowledgeEntry[] = [];
+  private draftText = "";
   private draftEntries: KnowledgeEntry[] = [];
   private draftFilename?: string;
   private files: KnowledgeFileSummary[] = [];
@@ -453,12 +454,63 @@ export class KnowledgeStore {
 
   importDraft(filename: string, content: string): KnowledgeStatus {
     this.draftFilename = filename.trim().slice(0, 200);
+    this.draftText = content.replace(/[，。！？、：；“”\s]/gu, "");
     this.draftEntries = extractDraftTerms(content);
     this.rebuildIndex();
     return this.getStatus();
   }
 
+  draftTerms(): string[] {
+    return this.draftEntries.filter(entry => entry.priority === 11).map(entry => entry.term);
+  }
+
+  nameSuggestions(text: string, names: readonly string[]) {
+    const edits: Array<{ offset: number; from: string; to: string }> = [];
+    if (!this.lexicon.size || !names.length) return edits;
+    for (const match of text.matchAll(/([一-鿿]{3})(?=先生|女士)/gu)) {
+      const from = match[1]!;
+      if (names.includes(from) || names.includes(from.slice(1))) continue;
+      const candidates = names.filter(word => {
+        if (word.length !== 3 || word[0] !== from[0]) return false;
+        const a = this.lexicon.charScore(word[1]!, from[1]!);
+        const b = this.lexicon.charScore(word[2]!, from[2]!);
+        return Math.min(a, b) >= 0.78 && Math.max(a, b) >= 0.95;
+      });
+      if (candidates.length === 1) edits.push({ offset: match.index!, from, to: candidates[0]! });
+    }
+    return edits;
+  }
+
+  draftCorrections(text: string) {
+    const edits: Array<{ offset: number; from: string; to: string }> = [];
+    if (!this.draftText || !this.lexicon.size) return edits;
+    const chars = [...text.matchAll(/[一-鿿]/gu)];
+    for (let i = 3; i + 3 < chars.length; i++) {
+      const group = chars.slice(i - 3, i + 4);
+      if (group[6]!.index! - group[0]!.index! > 8) continue;
+      const span = group.map(c => c[0]).join("");
+      if (this.draftText.includes(span)) continue;
+      const left = span.slice(0, 3), right = span.slice(4);
+      const candidates = new Set<string>();
+      for (let j = this.draftText.indexOf(left); j >= 0; j = this.draftText.indexOf(left, j + 1)) {
+        if (this.draftText.startsWith(right, j + 4)) candidates.add(this.draftText[j + 3]!);
+        if (candidates.size > 1) break;
+      }
+      const from = span[3]!, to = [...candidates][0];
+      if (candidates.size === 1 && to && this.lexicon.charScore(from, to) >= 0.95
+        && !/[零〇一二三四五六七八九十百千万亿两]/.test(from + to)) {
+        // A single inconsistent spelling in the draft must not overrule repeated usage.
+        const count = (pair: string) => this.draftText.split(pair).length - 1;
+        if (count(from + right[0]) > count(to + right[0])
+          || count(left[2] + from) > count(left[2] + to)) continue;
+        edits.push({ offset: chars[i]!.index!, from, to });
+      }
+    }
+    return edits;
+  }
+
   clearDraft(): KnowledgeStatus {
+    this.draftText = "";
     this.draftFilename = undefined;
     this.draftEntries = [];
     this.rebuildIndex();

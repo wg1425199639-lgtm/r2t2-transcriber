@@ -1,31 +1,10 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { X } from "lucide-react";
 
-const PROMPT_LIMIT = 250;
 const SAVE_DELAY_MS = 400;
 const SEGMENT_NOTICE_MS = 4000;
-const SEPARATOR = ", ";
 const WORD_DELIMITERS = /[,，、；;\t\r\n]+/;
 const EMPTY_HOTWORDS: string[] = [];
-
-function normalizePart(text: string) {
-  return text.replace(/\s+/g, " ").trim();
-}
-
-export function computePromptBudget(hotwords: string[], background: string, maxChars = PROMPT_LIMIT) {
-  const normalizedHotwords = hotwords.map(normalizePart).filter(Boolean).join(SEPARATOR);
-  const normalizedBackground = normalizePart(background);
-  const separator = normalizedHotwords && normalizedBackground ? SEPARATOR : "";
-  const backgroundBudget = Math.max(0, maxChars - normalizedHotwords.length - separator.length);
-  const includedBackground = normalizedBackground.slice(0, backgroundBudget).replace(/[\uD800-\uDBFF]$/, "").trimEnd();
-
-  return {
-    totalChars: normalizedHotwords.length + separator.length + normalizedBackground.length,
-    backgroundBudget,
-    includedBackground,
-    backgroundTruncated: includedBackground.length < normalizedBackground.length,
-  };
-}
 
 export interface HotwordEditorProps {
   hotwords?: string[];
@@ -82,7 +61,7 @@ export function HotwordEditor({
 
   const query = search.trim().toLowerCase();
   const visibleWords = words.filter((word) => word.toLowerCase().includes(query));
-  const budget = computePromptBudget(words, draft);
+
 
   return (
     <section aria-label="热词与背景词" className="grid gap-2 text-sm">
@@ -119,7 +98,7 @@ export function HotwordEditor({
       />
       {visibleWords.length > 0 && (
         <ul aria-label="热词列表" className="flex flex-wrap content-start gap-1.5 max-h-[148px] overflow-y-auto overscroll-contain pr-1 [mask-image:linear-gradient(to_bottom,#000_calc(100%-16px),transparent)] pb-4">
-          {visibleWords.map((word) => (
+          {visibleWords.slice(0, 100).map((word) => (
             <li key={word} className="inline-flex h-7 max-w-full items-center gap-1 px-2 rounded-[6px] border border-[var(--border)] bg-[var(--bg-elevated)] text-[13px] whitespace-nowrap">
               <span className="min-w-0 truncate" title={word}>{word}</span>
               <button
@@ -152,13 +131,8 @@ export function HotwordEditor({
         }}
       />
       <div className="grid gap-1 text-xs text-[var(--text-2)]">
-        <span className={`mt-1 text-right text-[11px] font-mono tabular-nums ${budget.totalChars > PROMPT_LIMIT ? "text-[var(--warn)]" : "text-[var(--text-3)]"}`}>
-          {budget.totalChars} / {PROMPT_LIMIT}
-        </span>
-        {computePromptBudget(words, "").totalChars > PROMPT_LIMIT && (
-          <span className="text-[var(--warn)]">部分热词超出上限，请将重要人名放在前面</span>
-        )}
-        {budget.backgroundTruncated && <span className="text-[var(--warn)]">背景词将被截断</span>}
+        {visibleWords.length > 100 && <span>仅显示前 100 条，可搜索其余词条。</span>}
+        <span>每段按需选取至多 3 个词，共 24 字符。提问时关闭提示。背景仅作选词与校对参考。</span>
         <div role="status">
           {appliesFromSegment !== null && (
             <span

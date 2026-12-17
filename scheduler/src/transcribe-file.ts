@@ -1,3 +1,4 @@
+import { verifyAudio, verifierReady } from "./verifier.js";
 import { constants } from "node:fs";
 import { appendFile, open, rename, stat } from "node:fs/promises";
 import { join } from "node:path";
@@ -22,6 +23,8 @@ export async function transcribeFile(path: string, dir: string, context: string,
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   const draft = join(dir, "快速补转中.txt");
   const timeline = join(dir, "快速补转时间轴.txt");
+  const reference = join(dir, "独立复核.txt");
+  let enabled = verifierReady();
   let vad: SileroVad | undefined;
   const cancel = () => { void api.stop().catch(console.error); };
   signal.addEventListener("abort", cancel, { once: true });
@@ -44,14 +47,28 @@ export async function transcribeFile(path: string, dir: string, context: string,
       signal.throwIfAborted();
       const { pcm, start, end, voiced } = current.value;
       // CPU segmentation can look ahead one block while Metal decodes the current block.
-      const [result, lookahead] = await Promise.allSettled([
+      const [result, lookahead, independent] = await Promise.allSettled([
         voiced ? api.transcribeBlock(pcm, context, signal) : Promise.resolve(""),
         parts.next(),
+        enabled && voiced ? verifyAudio(pcm, signal) : Promise.resolve(""),
+
       ]);
       if (result.status === "rejected") throw result.reason;
       if (lookahead.status === "rejected") throw lookahead.reason;
       const text = result.value.replace(/\s+/gu, " ").trim();
       const stamp = `[${clock(start)}–${clock(end)}]`;
+      signal.throwIfAborted();
+      if (enabled && voiced) {
+        const note = independent.status === "fulfilled"
+          ? independent.value || "（未识别出文字）" : "（独立复核失败，后续仅保留主稿）";
+        if (independent.status === "rejected") enabled = false;
+        try {
+          await appendFile(reference, stamp + " " + note + "\n", { mode: 0o600 });
+        } catch {
+          enabled = false;
+          console.error("[recovery] 独立复核稿写入失败");
+        }
+      }
       if (voiced && !text) {
         consecutiveEmptyVoiced++;
         console.error(`[recovery] ${stamp} VAD detected energy/speech but offline ASR returned empty text (${consecutiveEmptyVoiced})`);

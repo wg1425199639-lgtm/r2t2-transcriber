@@ -2,7 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { computePromptBudget, HotwordEditor } from "./HotwordEditor";
+import { HotwordEditor } from "./HotwordEditor";
 
 afterEach(() => {
   cleanup();
@@ -51,20 +51,12 @@ describe("HotwordEditor", () => {
     expect(onSave).not.toHaveBeenCalled();
   });
 
-  it("counts normalized prompt characters and allocates to hotwords first", () => {
-    const hotwords = ["甲".repeat(244), "乙"];
-    const background = " 丙\n丁  戊 ";
-    render(<HotwordEditor hotwords={hotwords} background={background} onSave={vi.fn()} />);
-
-    expect(screen.getByText("254 / 250")).toBeTruthy();
-    expect(screen.getByText("背景词将被截断")).toBeTruthy();
-    expect(computePromptBudget(hotwords, background)).toEqual({
-      totalChars: 254,
-      backgroundBudget: 1,
-      includedBackground: "丙",
-      backgroundTruncated: true,
-    });
-    expect(computePromptBudget(["甲乙"], "丙", 2).includedBackground).toBe("");
+  it("keeps the full library searchable without rendering thousands of chips", () => {
+    const hotwords = Array.from({ length: 3000 }, (_, i) => "术语" + i);
+    render(<HotwordEditor hotwords={hotwords} onSave={vi.fn()} />);
+    expect(screen.queryByText("术语2999")).toBeNull();
+    fireEvent.change(screen.getByLabelText("搜索热词"), { target: { value: "2999" } });
+    expect(screen.getByText("术语2999")).toBeTruthy();
   });
 
   it("shows which segment will use the changes", () => {

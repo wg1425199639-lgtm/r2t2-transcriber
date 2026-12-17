@@ -133,7 +133,10 @@ export function buildUserPrompt(params: {
   knowledge?: readonly KnowledgeMatch[];
 }): string {
   const parts: string[] = [];
-  if (params.hotwords.length) parts.push(`热词（优先保留或纠错为这些词）：${params.hotwords.slice(0, 40).join("、")}`);
+  const nearby = [params.previous ?? "", params.current].join(" ");
+  const relevant = params.hotwords.filter(word => word.length >= 2 && word.length <= 24
+    && Array.from({ length: word.length - 1 }, (_, i) => word.slice(i, i + 2)).some(pair => nearby.includes(pair)));
+  if (relevant.length) parts.push(`相关词（只作参考，不补写，存疑保留原文）　${relevant.slice(0, 8).join("、")}`);
   if (params.knowledge?.length) {
     const hint = formatKnowledgeHint(params.knowledge);
     if (hint) parts.push(hint);

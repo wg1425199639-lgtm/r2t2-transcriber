@@ -1,3 +1,6 @@
+import { Meeting, LiveGuard, anomaly, retryPlain, type Mode } from "./meeting.js";
+import { verifyAudio, verifierReady } from "./verifier.js";
+import { appendFile } from "node:fs/promises";
 import { ProofService } from "./proof-service.js";
 import { ProofLlmStore } from "./proof-llm-store.js";
 import { ProofLlmService, testLlmConnection } from "./proof-llm.js";
@@ -182,6 +185,8 @@ interface AudioSegment {
 }
 
 interface ActiveSegment {
+  guard: LiveGuard;
+  frames: Buffer[];
   id: number;
   session: AsrSession;
   openedAt: number;
@@ -219,6 +224,7 @@ class Recording {
   private logFailed = false;
   private lastLevelAt = -Infinity;
   private openedSegmentId = 0;
+  readonly meeting = new Meeting();
   private vadState: VadState = "idle";
   private started = false;
   private abortDrain = false;
@@ -229,6 +235,8 @@ class Recording {
     private readonly emit: (msg: ServerMessage) => void,
     private readonly updateState: (state: "running" | undefined, vad: VadState) => void,
     private readonly frameMs: FrameMs,
+    private readonly mode: () => Mode,
+    private readonly knowledge: KnowledgeStore,
     private readonly onEngineReady?: () => void,
   ) {
     this.frameBytes = frameMs === FRAME_MS ? FRAME_BYTES : SHORT_FRAME_BYTES;
@@ -622,7 +630,10 @@ class Recording {
     const offsetSec = startByte / (SAMPLE_RATE * SAMPLE_BYTES);
     if (this.active) throw new Error("An ASR segment is already open");
     this.openedSegmentId = action.segmentId;
-    const context = this.hotwords.toPromptContext();
+    const { hotwords, background } = this.hotwords.get();
+    const mode = this.mode();
+    const { phase, context } = this.meeting.plan(mode, hotwords, background, this.knowledge.draftTerms());
+    this.emit({ type: "meeting.status", mode, phase, verifier: verifierReady() });
     let session: AsrSession;
     try {
       session = await this.adapter.openSession({ language: "Chinese", chunkMs: this.frameMs, context });
@@ -631,14 +642,13 @@ class Recording {
       return false;
     }
     const segment: ActiveSegment = {
+      guard: new LiveGuard(context), frames: [],
       id: action.segmentId, session, openedAt: Date.now(), offsetSec, nextSeq: 1, audioBytes: 0, failed: false,
     };
     this.active = segment;
     session.onDelta((text) => {
       if (this.active !== segment || segment.failed || !text) return;
-      const tsMs = Date.now();
-      this.ensureSegmentStart(segment, tsMs);
-      this.record({ type: "transcript.delta", segmentId: segment.id, seq: segment.nextSeq++, text, tsMs });
+      this.publishText(segment, segment.guard.push(text));
     });
     session.onError((error) => this.abortSegment(segment, error));
     for (const frame of action.preroll) {
@@ -651,7 +661,10 @@ class Recording {
   private async pushSegmentAudio(segment: ActiveSegment, pcm: Buffer, tailSilence = false): Promise<void> {
     try {
       await segment.session.pushAudio(pcm);
-      if (!tailSilence) segment.audioBytes += pcm.length;
+      if (!tailSilence) {
+        segment.audioBytes += pcm.length;
+        segment.frames.push(pcm);
+      }
     } catch (error) {
       this.abortSegment(segment, error);
     }
@@ -673,6 +686,42 @@ class Recording {
     }
   }
 
+  private publishText(segment: ActiveSegment, text: string,
+    repair?: { reason: string; original: string; alternate: string }): void {
+    if (!text) return;
+    const tsMs = Date.now();
+    this.ensureSegmentStart(segment, tsMs);
+    this.record({ type: "transcript.delta", segmentId: segment.id, seq: segment.nextSeq++, text, tsMs,
+      ...(repair ? { repair } : {}) });
+  }
+
+  private async finalizeText(segment: ActiveSegment): Promise<void> {
+    const { guard, frames } = segment;
+    this.publishText(segment, guard.push("", true));
+    if (!guard.reason) {
+      this.meeting.observe(guard.raw);
+      return;
+    }
+    let plain = "", alternate = "";
+    if (!this.abortDrain && frames.length) {
+      const timeout = this.controller.signal.aborted ? 4000 : 15_000;
+      const attempts = await Promise.allSettled([
+        retryPlain(this.adapter, frames, this.frameMs, timeout),
+        verifyAudio(Buffer.concat(frames), AbortSignal.timeout(timeout)),
+      ]);
+      if (attempts[0].status === "fulfilled") plain = attempts[0].value;
+      if (attempts[1].status === "fulfilled") alternate = attempts[1].value;
+    }
+    const ok = plain && !anomaly(plain, guard.context);
+    if (!ok) {
+      this.incomplete = true;
+      this.warn("REVIEW_AUDIO", "异常片段未能可靠恢复，请核听原声或会后补转。");
+    }
+    this.publishText(segment, ok ? plain : "【异常片段，待核听】",
+      { reason: guard.reason, original: guard.raw, alternate });
+    if (ok) this.meeting.observe(plain);
+  }
+
   private async finishSegment(segment: ActiveSegment, action: FinishAction): Promise<void> {
     if (action.reason !== "stop") this.setVad(action.reason === "pause" ? "pausing" : "rotating");
     let timer: NodeJS.Timeout | undefined;
@@ -684,6 +733,8 @@ class Recording {
           timer = setTimeout(() => reject(new Error("Timed out waiting for final transcription")), timeoutMs);
         }),
       ]);
+      clearTimeout(timer);
+      if (!segment.failed) await this.finalizeText(segment);
     } catch (error) {
       this.abortSegment(segment, error);
     } finally {
@@ -711,7 +762,8 @@ class Recording {
       this.audioIndexDirty = true;
       void this.flushAudioIndex();
     }
-    this.record({ type: "segment.start", segmentId: segment.id, tsMs });
+    this.record({ type: "segment.start", segmentId: segment.id, tsMs,
+      recordingId: this.sessionId, offsetSec: segment.offsetSec });
   }
 
   private record(record: TranscriptLogRecord): void {
@@ -755,6 +807,8 @@ class Scheduler {
   private readonly knowledge = new KnowledgeStore();
   private readonly captionStyleStore = new CaptionStyleStore();
   private readonly hotwords = new HotwordsStore();
+  private mode: Mode = "auto";
+  private learning = Promise.resolve();
   private readonly adapter: AsrAdapter;
   private readonly ws: SchedulerWsServer;
   private readonly shutdownSignal = new AbortController();
@@ -857,7 +911,7 @@ class Scheduler {
   }
 
   private async recover(id: string, signal: AbortSignal): Promise<void> {
-    const context = this.hotwords.toPromptContext();
+    const context = ""; // Independent recovery should not repeat the live prompt.
     const running = (percent: number) => this.publishRecovery({
       type: "recovery.status", phase: "running", id, percent,
       message: percent ? "正在补转" : "正在切换到补转模式",
@@ -893,6 +947,7 @@ class Scheduler {
       this.shutdownSignal.abort();
       this.proof.close();
       this.proofLlm.close();
+      await this.learning;
       this.recovery?.controller.abort();
       await this.recovery?.task;
       await this.stopRecording(true);
@@ -913,6 +968,27 @@ class Scheduler {
   private async handle(ws: WebSocket, message: ClientMessage): Promise<void> {
     if (this.shutdownSignal.signal.aborted) return;
     switch (message.type) {
+      case "meeting.set":
+        this.mode = message.mode;
+        this.ws.broadcast(this.meetingStatus());
+        break;
+      case "draft.check":
+        this.ws.send(ws, { type: "draft.result", requestId: message.requestId,
+          edits: [
+            ...this.knowledge.nameSuggestions(message.text, this.hotwords.get().hotwords),
+            ...this.knowledge.draftCorrections(message.text),
+          ] });
+        break;
+      case "learning.edit": {
+        const root = join(DATA_DIR, "learning");
+        const row = JSON.stringify({ ...message, at: Date.now() }) + "\n";
+        this.learning = this.learning.then(async () => {
+          await mkdir(root, { mode: 0o700, recursive: true });
+          await appendFile(join(root, "confirmed.jsonl"), row, { mode: 0o600 });
+        }).catch(() => this.ws.send(ws, { type: "warn", code: "LEARNING", msg: "本次校对未写入本机记录" }));
+        await this.learning;
+        break;
+      }
       case "proof.check":
         this.proof.submit({
           text: message.text, final: message.final, words: this.hotwords.get().hotwords,
@@ -1004,6 +1080,7 @@ class Scheduler {
         this.ws.send(ws, { type: "caption.style", ...this.captionStyleStore.get() });
         this.ws.send(ws, { type: "warmup", ready: this.warmedUp });
         this.ws.send(ws, this.hotwordsMessage());
+        this.ws.send(ws, this.meetingStatus());
         if (this.recoveryStatus) this.ws.send(ws, this.recoveryStatus);
         await this.restoreTranscript(ws);
         if (this.warmupFailure) this.ws.send(ws, { type: "warn", code: "ENGINE", msg: this.warmupFailure });
@@ -1144,6 +1221,11 @@ class Scheduler {
     };
   }
 
+  private meetingStatus(): ServerMessage {
+    return { type: "meeting.status", mode: this.mode, verifier: verifierReady(),
+      phase: this.mode === "auto" ? this.recording?.meeting.phase ?? "host" : this.mode };
+  }
+
   private hotwordsMessage(): ServerMessage {
     return {
       type: "hotwords", ...this.hotwords.get(), appliesFromSegment: this.recording?.nextSegmentId ?? 1,
@@ -1162,6 +1244,8 @@ class Scheduler {
         if (this.state.state !== "stopping") this.setState(state ?? this.state.state, vad);
       },
       frameMs,
+      () => this.mode,
+      this.knowledge,
       () => this.markEngineReady(),
     );
     this.recording = recording;

@@ -23,6 +23,9 @@ export function displayedText(segment: TranscriptSegment): string {
 
 export interface TranscriptSegment {
   edits?: Edit[];
+  recordingId?: string;
+  offsetSec?: number;
+  repair?: Message<"transcript.delta">["repair"];
   segmentId: number;
   startedAtMs: number;
   text: string;
@@ -49,6 +52,7 @@ export interface SessionSnapshot {
   vadState: Message<"state">["vad"];
   devices: Message<"devices">["devices"];
   level: Omit<Message<"level">, "type"> & { lastNonSilentTsMs: number | null };
+  meeting?: Message<"meeting.status">;
   hotwords: string[];
   background: string;
   appliesFromSegment: number | null;
@@ -157,6 +161,9 @@ export class SessionStore {
 
   stopSession = (): boolean => this.client.send({ type: "session.stop" });
 
+  setMode = (mode: Message<"meeting.status">["mode"]): boolean =>
+    this.client.send({ type: "meeting.set", mode });
+
   setHotwords = (hotwords: string[], background: string): boolean =>
     this.client.send({ type: "hotwords.set", hotwords, background });
 
@@ -177,10 +184,48 @@ export class SessionStore {
 
   reloadKnowledge = (): boolean => this.client.send({ type: "knowledge.reload" });
 
-  importKnowledgeDraft = (filename: string, content: string): boolean =>
-    this.client.send({ type: "knowledge.importDraft", filename, content });
+  private draftQueue: TranscriptSegment[] = [];
+  private draftCheck?: { requestId: number; segment: TranscriptSegment };
 
-  clearKnowledgeDraft = (): boolean => this.client.send({ type: "knowledge.clearDraft" });
+  importKnowledgeDraft = (filename: string, content: string): boolean => {
+    if (!this.client.send({ type: "knowledge.importDraft", filename, content })) return false;
+    this.draftQueue = this.snapshot.segments.slice(this.snapshot.recordingStart)
+      .filter(segment => !segment.active && segment.text.length > 0 && segment.text.length <= 2000);
+    this.nextDraftCheck();
+    return true;
+  };
+
+  private nextDraftCheck() {
+    const segment = this.draftQueue.shift();
+    this.draftCheck = undefined;
+    if (!segment) return;
+    const requestId = ++this.proofId;
+    this.draftCheck = { segment, requestId };
+    if (!this.client.send({ type: "draft.check", requestId, text: segment.text })) {
+      this.draftQueue = [];
+      this.draftCheck = undefined;
+    }
+  }
+
+  private receiveDraft(message: Message<"draft.result">) {
+    if (message.requestId !== this.draftCheck?.requestId) return;
+    const { segment } = this.draftCheck;
+    if (message.edits.length) {
+      const segments = this.snapshot.segments.map(item => {
+        if (item.startedAtMs !== segment.startedAtMs || item.segmentId !== segment.segmentId
+          || item.text !== segment.text) return item;
+        return this.mergeSegmentEdits(item, message.edits, 0, segment.text) ?? item;
+      });
+      this.update({ segments });
+    }
+    this.nextDraftCheck();
+  }
+
+  clearKnowledgeDraft = (): boolean => {
+    this.draftQueue = [];
+    this.draftCheck = undefined;
+    return this.client.send({ type: "knowledge.clearDraft" });
+  };
 
   refreshDevices = (): boolean => this.client.send({ type: "devices.list" });
 
@@ -208,7 +253,18 @@ export class SessionStore {
     if (enabled && last?.active) this.scheduleCheck(last.segmentId, false);
   };
 
+  private learn(segment: TranscriptSegment, offset: number, action: "accept" | "undo") {
+    const { recordingId, offsetSec } = segment;
+    const edit = segment.edits?.find(e => e.offset === offset && !e.undone);
+    if (!recordingId || offsetSec === undefined || !edit || Boolean(edit.pending) !== (action === "accept")
+      || !this.snapshot.segments.includes(segment)) return;
+    const { from, to } = edit;
+    this.client.send({ type: "learning.edit", action, recordingId, offsetSec, segmentId: segment.segmentId,
+      context: segment.text.slice(Math.max(0, offset - 40), offset + from.length + 40), edit: { offset, from, to } });
+  }
+
   acceptEdit = (segment: TranscriptSegment, offset: number): void => {
+    this.learn(segment, offset, "accept");
     const segments = this.snapshot.segments.map(item => item === segment ? {
       ...item, edits: item.edits?.map(edit => edit.offset === offset && !edit.undone
         ? { ...edit, pending: false } : edit),
@@ -217,6 +273,7 @@ export class SessionStore {
   };
 
   undoEdit = (segment: TranscriptSegment, offset: number): void => {
+    this.learn(segment, offset, "undo");
     const segments = this.snapshot.segments.map(item => item === segment ? {
       ...item, edits: item.edits?.map(edit => edit.offset === offset ? { ...edit, undone: true } : edit),
     } : item);
@@ -366,6 +423,8 @@ export class SessionStore {
 
   clearTranscript = (): void => {
     this.cancelChecks();
+    this.draftQueue = [];
+    this.draftCheck = undefined;
     // Remember only a timestamp, never a copy of the transcript.
     if (this.clearKey && this.lastTextAt) {
       try { localStorage.setItem(this.clearKey, String(this.lastTextAt)); } catch { /* In-memory clear still works. */ }
@@ -433,6 +492,12 @@ export class SessionStore {
           const segment = this.snapshot.segments.at(-1);
           if (segment?.active) this.scheduleCheck(segment.segmentId, false);
         }
+        break;
+      case "meeting.status":
+        this.update({ meeting: message });
+        break;
+      case "draft.result":
+        this.receiveDraft(message);
         break;
       case "proof.result":
         this.applyChecks(message);
@@ -545,6 +610,11 @@ export class SessionStore {
         }
         this.update({ segments: segments.filter((_, position) => position !== index) });
       } else {
+        if (!this.overlay && this.snapshot.proofEnabled && current.text.length <= 2000
+          && (this.snapshot.knowledge?.draftFilename || /先生|女士/.test(current.text))) {
+          this.draftQueue.push(current);
+          if (!this.draftCheck) this.nextDraftCheck();
+        }
         this.lastProofChecked.delete(segmentId);
         const usedLlm = this.scheduleLlmCheck(segmentId);
         if (usedLlm) {
@@ -565,8 +635,10 @@ export class SessionStore {
 
     const segment = current ?? { segmentId, startedAtMs: message.tsMs, text: "", active: true };
     const next = message.type === "transcript.delta"
-      ? { ...segment, text: segment.text + message.text }
-      : segment;
+      ? message.repair
+        ? { ...segment, text: message.text, edits: [], repair: message.repair }
+        : { ...segment, text: segment.text + message.text }
+      : { ...segment, recordingId: message.recordingId, offsetSec: message.offsetSec };
     if (message.type === "transcript.delta") progress.lastSeq = message.seq;
     progress.index = index ?? segments.length;
     this.segmentProgress.set(segmentId, progress);

@@ -16,6 +16,23 @@ import {
 import { ManagedProcess } from "../process-manager.js";
 import type { AsrAdapter, AsrSession, AsrSessionOptions } from "./adapter.js";
 
+// Some final snapshots revise an early homophone but share a long, stable
+// suffix with the stream. Keep already displayed words and append only new audio.
+export function finalDelta(emitted: string, snapshot: string): string {
+  if (snapshot.startsWith(emitted)) return snapshot.slice(emitted.length);
+  if (emitted.startsWith(snapshot)) return "";
+  let prefix = 0;
+  for (const character of snapshot) {
+    if (!emitted.startsWith(character, prefix)) break;
+    prefix += character.length;
+  }
+  const stableEnd = Array.from(emitted.slice(prefix)).slice(-6);
+  if (stableEnd.length === 6 && snapshot.slice(0, emitted.length).endsWith(stableEnd.join(""))) {
+    return snapshot.slice(emitted.length);
+  }
+  return snapshot.slice(prefix);
+}
+
 export function waitForDrain(req: Pick<http.ClientRequest, "once" | "off">): Promise<void> {
   return new Promise((resolve, reject) => {
     const cleanup = (): void => {
@@ -265,16 +282,7 @@ class R2T2Session implements AsrSession {
 
   private complete(text: string): void {
     if (!this.finishing) throw new Error("R2T2 sent its final transcription before END");
-    let prefixLength = this.emittedText.length;
-    if (!text.startsWith(this.emittedText)) {
-      prefixLength = 0;
-      for (const character of text) {
-        if (!this.emittedText.startsWith(character, prefixLength)) break;
-        prefixLength += character.length;
-      }
-      console.error(`[warn] R2T2 final text diverged after ${prefixLength} UTF-16 units`);
-    }
-    this.emitDelta(text.slice(prefixLength));
+    this.emitDelta(finalDelta(this.emittedText, text));
     this.finalCallback?.(text);
     if (this.close()) this.resolveCompletion();
   }

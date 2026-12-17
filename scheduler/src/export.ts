@@ -67,7 +67,7 @@ async function readSegments(path: string): Promise<TranscriptSegment[]> {
     if (!record.success || record.data.type !== "transcript.delta") return;
     const { segmentId, tsMs, text } = record.data;
     const segment = segments.get(segmentId);
-    if (segment) segment.text += text;
+    if (segment) segment.text = record.data.repair ? text : segment.text + text;
     else segments.set(segmentId, { segmentId, tsMs, text });
   };
 
